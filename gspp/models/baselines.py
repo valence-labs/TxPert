@@ -7,9 +7,12 @@ from loguru import logger
 import random
 import torch
 import numpy as np
+import networkx as nx
 
 from gspp.data.datamodule import XcelltypePerturbDataset
 from gspp.data.datamodule import PertDataModule
+from gspp.data.graphmodule import GSPGraph
+from gspp.constants import CELL_TYPE
 
 
 class PertBaseline:
@@ -19,9 +22,11 @@ class PertBaseline:
         """
         logger.info("Instatiating Baseline")
 
-    def parse_inputs(self, datamodule: PertDataModule):
+    def parse_inputs(
+        self, datamodule: PertDataModule, graphmodule: GSPGraph = None
+    ):
         """
-        Parse the inputs for the prepare_baseline funciton from the datamodule
+        Parse the inputs for the prepare_baseline function from the datamodule
         """
         raise NotImplementedError
 
@@ -56,14 +61,15 @@ class MeanBaseline(PertBaseline):
         self.global_mean = global_mean
         self.global_double = global_double
 
-        logger.info("Instatiating General Baseline")
+        logger.info("Instatiating MeanBaseline")
 
     def parse_inputs(
         self,
         datamodule: PertDataModule,
+        graphmodule: GSPGraph = None,
     ):
         """
-        Parse the inputs for the prepare_baseline funciton from the datamodule
+        Parse the inputs for the prepare_baseline function from the datamodule
         """
         return {
             "pert2id": datamodule.pert2id,
@@ -84,7 +90,7 @@ class MeanBaseline(PertBaseline):
         output_dim: int,
     ):
         """
-        Prepare the baseline by computing the deltas for each cell-type x batch x perturbation combination in the training data OR computing the global deltas per cell-type if the perturbation was not seen in training
+        Prepare the baseline by computing the deltas for each cell-type x perturbation combination in the training data OR computing the global deltas per cell-type if the perturbation was not seen in training
 
         Args:
             pert2id (Dict[str, int]): A dictionary mapping perturbations to their IDs
@@ -99,6 +105,7 @@ class MeanBaseline(PertBaseline):
         self.pert2id = pert2id
         self.output_dim = output_dim
 
+        # Determine set of test cell-type x perturbations combinations in test set; we can skip those with len(p)==1 as all contain -1 (control)
         test_perts = [
             [p for p in perts if p != -1] for perts in test_ds.pert_conditions
         ]
@@ -106,6 +113,7 @@ class MeanBaseline(PertBaseline):
 
         unique_test_perts = list(set(test_perts))
 
+        # Determine set of test cell-type x perturbations combinations in training set
         train_perts = [
             [p for p in perts if p != -1] for perts in train_ds.pert_conditions
         ]
@@ -130,7 +138,7 @@ class MeanBaseline(PertBaseline):
             or (len(p) == 1 and any([p[0] in pert for pert in unique_test_perts]))
         ]
 
-        # Compute mean control of the test cell-types
+        # Compute mean control of test cell-type
         self.test_cntr_mean = {
             ct: test_ds.control_data[test_ds.control_cell_types == ct][
                 :, : self.output_dim
@@ -156,7 +164,6 @@ class MeanBaseline(PertBaseline):
 
         deltas = []
 
-        # Derive delta for each sample in the training data
         for idx, row in enumerate(train_perturbed):
             c = train_ds.pert_conditions.iloc[idx]
             ct = train_ds.treatment_cell_types.iloc[idx]
@@ -168,14 +175,13 @@ class MeanBaseline(PertBaseline):
 
         deltas = torch.stack(deltas)
 
-        # Compute deltas separately for each training cell-type
         for ct in train_cell_types:
             logger.info(f"Computing heuristic for {ct}")
 
             self.global_delta[ct] = {}
 
             # Identify control and cell-type indices and remove the control indices
-            cntr_indices = np.where(train_ds.pert_conditions.isin([["ctrl"]]))[0]
+            cntr_indices = train_ds.control_ct_indices[ct]
             ct_indices = np.where(train_ds.all_cell_types == ct)[0]
             ct_indices = np.setdiff1d(ct_indices, cntr_indices)
 
@@ -186,13 +192,14 @@ class MeanBaseline(PertBaseline):
                     single_pert_indices if order == "single" else double_pert_indices,
                 )
 
-                # Compute global deltas
+                # Compute global mean pert effect and derive global deltas
                 self.global_delta[ct][order] = (
                     deltas[ct_order_indices].mean(0),
                     len(ct_order_indices),
                 )
 
             # Now computing the same per perturbation (if seen in training)
+            skipped = 0
             for p in tqdm(seen_perts):
                 if len(p) == 1:
                     pert_indices = np.where(
@@ -217,13 +224,18 @@ class MeanBaseline(PertBaseline):
 
                 # Skip if perturbation is not in this cell-type
                 if len(intersection_p) == 0:
+                    skipped += 1
                     continue
 
-                # Compute mean perturbation delta
+                # Compute mean perturbation effect and derive delta
                 self.delta_dict[ct][p] = (
                     deltas[intersection_p].mean(0),
                     p_sample_count,
                 )
+
+            logger.info(
+                f"Skipped {skipped} / {len(seen_perts)} perturbations because they were not in the training set for cell-type {ct}"
+            )
 
     def apply_baseline(self, test_ds: XcelltypePerturbDataset):
         """
@@ -245,13 +257,20 @@ class MeanBaseline(PertBaseline):
         truths = []
         batch_cats = []
 
+        # Count how often we used global vs. local (pert-specific) deltas
+        glob = 0
+        loc = 0
+
         for idx, c in enumerate(tqdm(conditions)):
-            ct, perts, dose = c.split("_")
+            ct, perts, dose = c.rsplit("_", 2)  # cell types may contain "_"
             cell_types.append(ct)
             pert_cats.append(perts)
             batch_cats.append(test_ds.treatment_cell_batches.iloc[idx])
             dose_cats.append(dose)
-            perts = [p for p in perts.split("+") if p != "ctrl"]
+            perts = [
+                p for p in perts.split("+") if p != "ctrl"
+            ]  # Removing the annoying -1 for the control
+
             pert_indices = [self.pert2id[p] for p in perts]
 
             double_deltas = []
@@ -268,6 +287,8 @@ class MeanBaseline(PertBaseline):
                 )
                 and not self.global_mean
             ):
+                loc += 1
+
                 # We combine the knowledge from all training cell-types that are available (will be averaged out in the end)
                 for val in self.delta_dict.values():
                     if tuple(pert_indices) in val.keys():
@@ -275,6 +296,8 @@ class MeanBaseline(PertBaseline):
 
             # Next, check if we want to use a global mean based exclusively on doubles in the training data
             elif len(pert_indices) == 2 and self.global_mean and self.global_double:
+                glob += 1
+
                 # We combine the knowledge from all training cell-types that are available (will be averaged out in the end)
                 for val in self.global_delta.values():
                     double_deltas.append(val["double"])
@@ -293,12 +316,16 @@ class MeanBaseline(PertBaseline):
                         )
                         and not self.global_mean
                     ):
+                        loc += 1
+
                         # We combine the knowledge from all training cell-types that are available (will be averaged out in the end)
                         for val in self.delta_dict.values():
                             if tuple([p_idx]) in val.keys():
                                 individual_deltas[sub_idx].append(val[tuple([p_idx])])
 
                     else:
+                        glob += 1
+
                         # We combine the knowledge from all training cell-types that are available (will be averaged out in the end)
                         for val in self.global_delta.values():
                             individual_deltas[sub_idx].append(val["single"])
@@ -332,6 +359,10 @@ class MeanBaseline(PertBaseline):
 
             truths.append(test_ds.pert_data[idx, : self.output_dim])
 
+        logger.info(
+            f"Used global deltas {glob} times and pert-specific deltas {loc} times"
+        )
+
         results = {}
         results["pert_cat"] = np.array(pert_cats)
         results["dose_cat"] = np.array(dose_cats)
@@ -348,7 +379,7 @@ class ExperimentalAccuracy(PertBaseline):
         self,
         test_seen: Union[int, float] = 0.5,
         with_replacement: bool = False,
-        aggregate_batches: bool = True,
+        global_mean: bool = True,
     ):
         """
         Simple baseline that helps to estimate the experimental accuracy of a scRNA-seq assay/dataset using a subsample for each perturbation of the test data
@@ -356,20 +387,21 @@ class ExperimentalAccuracy(PertBaseline):
         Args:
             test_seen (Union[int, float], optional): The number of samples seen per perturbation; fraction if float (0 < x < 1) and total number if int (x >= 1)
             with_replacement (bool, optional): Whether to sample with replacement
-            aggregate_batches (bool, optional): Whether to aggregate across batch effects
+            global_mean (bool, optional): Whether to aggregate samples across batches when applying the baseline
         """
-        logger.info("Instatiating Experimental Reproducibility")
+        logger.info("Instatiating ExperimentalAccuracy baseline")
 
         self.test_seen = test_seen
         self.with_replacement = with_replacement
-        self.aggregate_batches = aggregate_batches
+        self.global_mean = global_mean
 
     def parse_inputs(
         self,
         datamodule: PertDataModule,
+        graphmodule: GSPGraph = None,
     ):
         """
-        Parse the inputs for the prepare_baseline funciton from the datamodule
+        Parse the inputs for the prepare_baseline function from the datamodule
         """
         return {
             "test_cell_type": datamodule.test_cell_type,
@@ -426,20 +458,28 @@ class ExperimentalAccuracy(PertBaseline):
                     for idx, el in enumerate(test_ds.treatment_cell_batches)
                     if el == b
                 ]
-
                 combined_indices = np.intersect1d(p_indices, b_indices).tolist()
 
                 if len(combined_indices) == 0:
+                    logger.warning(
+                        f"No sample available for perturbation {p} in batch {b}"
+                    )
                     continue
 
-                # Determine absolute number of samples
-                sample_count = (
-                    int(self.test_seen * len(combined_indices))
-                    if self.test_seen < 1
-                    else int(self.test_seen)
-                )
-                # Always use at least one sample
-                sample_count = max(1, sample_count)
+                # Determine absolute number of samples with stochastic rounding
+                if self.test_seen < 1:
+                    # Fractional sampling: use stochastic rounding to avoid bias toward small batches
+                    float_count = self.test_seen * len(combined_indices)
+                    sample_count = int(float_count)
+                    # Add 1 with probability equal to the fractional part
+                    if random.random() < (float_count - sample_count):
+                        sample_count += 1
+                else:
+                    sample_count = int(self.test_seen)
+
+                # Skip this batch if no samples selected (allows small batches to contribute to validation)
+                if sample_count == 0:
+                    continue
 
                 # Randomly sample indices
                 self.pert2samples[p][b] = random.sample(combined_indices, sample_count)
@@ -464,8 +504,8 @@ class ExperimentalAccuracy(PertBaseline):
         truths = []
         batch_cats = []
 
+        # Build aggregated sample indices across all batches
         all_seen = {p: [] for p in self.pert2samples.keys()}
-
         for p, batch_indices in self.pert2samples.items():
             for indices in batch_indices.values():
                 all_seen[p].extend(indices)
@@ -476,14 +516,11 @@ class ExperimentalAccuracy(PertBaseline):
             perts = [p for p in test_ds.pert_conditions.iloc[idx] if p != -1]
             b = test_ds.treatment_cell_batches.iloc[idx]
 
-            # Get the subsampled indices associated to the present perturbation; match on batch if enough samples available and not aggregating across batches
-            if (
-                not self.aggregate_batches
-                and b in self.pert2samples[tuple(perts)].keys()
-            ):
+            # Get the subsampled indices: use batch-specific if global_mean=False, otherwise aggregate
+            if not self.global_mean and b in self.pert2samples[tuple(perts)].keys():
                 sample_indices = self.pert2samples[tuple(perts)][b]
             else:
-                # Aggregate across batches if not enough samples available
+                # Aggregate across batches
                 sample_indices = all_seen[tuple(perts)]
 
             # Skip samples that were used for the prediction unless sampling with replacement

@@ -1,161 +1,195 @@
-
 # TxPert
 A model for graph-supported perturbation prediction with transcriptomic data.
 
-## Installation
-### Install UV
-```sh
-curl -LsSf https://astral.sh/uv/install.sh | sh
-```
+TxPert builds on the [GEARS](https://www.nature.com/articles/s41587-023-01905-6) framework.
+It improves on how GEARS learns from gene-gene graphs, and conditions predictions on the perturbation and the cell line.
+The aim is to generalize to unseen perturbations, to combinations of perturbations, and to unseen cell lines.
 
-### Clone the repo
-```sh
+This repository has the full training and evaluation code, as well as a generic data-onboarding path for your own genetic perturbation datasets.
+
+## Installation
+
+Dependencies are managed with **[uv](https://docs.astral.sh/uv/)** and the committed **`uv.lock`**. Use **Python 3.12** (see `.python-version`).
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh   # or: pip install uv
 git clone git@github.com:valence-labs/TxPert.git
 cd TxPert
-```
-### Create and activate a Python 3.12 environment:
-```sh
-uv venv --python 3.12
-source .venv/bin/activate
-```
-### Install dependencies:
-Make sure you are on a system with compatible NVIDIA GPUs and CUDA drivers (typically a compute node).
-If using environment modules, load CUDA 12.4:
-```sh
-module load CUDA/12.4.0
-```
-Install the project (this step will install all the dependencies)
-```sh
-# Assuming you are in the TxPert folder
-uv pip install -e .
-```
-**Note:** The default `uv` cache dir is pointing to user's local home directory, which causes uv to fail hard-linking files (as partitions differ when using compute nodes). For enhanced performance, you can set the `UV_CACHE_DIR` variable to point to current folder (in the shell or in the slurm script). In interactive sessions, it would be something like:
-```sh
- export UV_CACHE_DIR=<PROJECT-DIRT>/.cache
+uv sync
 ```
 
-## Data Download
-Data should be automatically downloaded when running the code. The appropriate data will be downloaded to the `cache` folder in the current working directory. 
+This creates `.venv/` and installs the project together with every package pinned in `uv.lock`. That includes PyTorch 2.6 and the PyTorch Geometric extension wheels built for CUDA 12.4. Every package comes from public indexes (PyPI, the PyTorch wheel index, and the PyG wheel index).
 
-## Data Description
-### Single Cell Line Cache
-The single cell line adata cache is derived from the raw K562 essential gene perturbation dataset provided by Replogle et al. (2022). To ensure comparability with prior work, we follow the same preprocessing pipeline used in GEARS (Roohani et al., 2024) and CausalBench (Chevalley et al., 2022). This preprocessing includes:
-- Filtering to retain strong perturbation signals.
+Run commands with `uv run`, or activate the environment first:
 
-- Library size normalization (fixed to 4000 counts).
-
-- log1p transformation.
-
-- Highly variable gene selection (top 5000 genes).
-
-The data processing was for consistently and comparability, tightly based on 
-that provided by the GEARS authors in this [notebook](https://github.com/yhr91/GEARS_misc/blob/main/data/preprocessing/Replogle_2022_preprocess.ipynb). Additional discussion can be found in this [Github issue](https://github.com/snap-stanford/GEARS/issues/28).
-
-For convenience, there is also a repository-internal onboarding example under [data/onboard_dataset.ipynb].
-
-To utilize newly onboarded data, a few parameters must be set (in config or as command line arguments), namely
-- `datamodule.task_type` name of folder under `./cache` where the new data and task-defining splits were saved
-- `datamodule.train_cell_types` str of cell line/type, or list 
-- `datamodule.test_cell_type` str with cell line/type
-- (if adding data with a cell line not in 'K562', 'RPE1', 'hepg2', 'jurkat') `datamodule.suppress_cell_type_validation=true`
-
-
-### Cross Cell Line Cache
-The cross cell line adata cache includes perturbation data from four different cell lines:
-
-- K562 and RPE1 from [Replogle et al. (2022)](https://pubmed.ncbi.nlm.nih.gov/35688146/)
-
-- Jurkat and HepG2 from [Nadig et al. (2025)](https://www.nature.com/articles/s41588-025-02169-3)
-
-- K562_adamson from [Adamson et al. (2016)](https://pubmed.ncbi.nlm.nih.gov/27984733/)
-
-Each cell line is initially processed independently using the same procedure as for the single-cell line cache, except that highly variable gene (HVG) selection is deferred. After individual processing, the datasets are concatenated, and HVGs are selected based on the intersection of:
-
-- HVGs from the test cell line, and
-
-- All genes present in the training cell lines
-
-This ensures a consistent and comparable gene feature space across datasets.
-
-
-### Differential Expression Analysis
-For each cell line, we also perform differential gene expression analysis. Perturbed cells are grouped by perturbation target, and unperturbed cells are used as the reference group. The results of this analysis are stored as metadata under the uns attribute of each adata object.
-
-
-
-## Experiments
-We provide datasets and code here to reproduce the experiments shown in the paper for two OOD tasks:
-1. Transfer to **unseen perturbations** within cell type
-2. Transfer to an **unseen cell line**
-
-We focus on the **K562 cell type** here as well as models that **only rely on public data sources** for training.
-
-### TxPert Inference with a Checkpoint
-To run inference for prediction of perturbation effects on unseen perturbations with one of our pretrained models, use
-```
-python main.py --config-name=config-[model_type] 
-```
-Available models (`model_type`) are `gat`, `exphormer` and `exphormer-mg`. Note that we provide only a subset of models reported in the paper as most of our best models rely on proprietary knowledge graphs (KGs). In particular, the `exphormer-mg` reported here uses two KGs (STRINGdb and GO) as an example of multi-graph (MG) reasoning. However, the model reported in the paper uses two additional proprietary KGs and achieves higher performance.
-
-To run the same experiment for transfer to an unseen cell type, use
-```
-python main.py --config-name=config-x-cell-gat
+```bash
+uv run python main.py --config-name=config-demo
+# or
+source .venv/bin/activate && python main.py --config-name=config-demo
 ```
 
-All provided configs are found in the folder `configs/`, and can be updated or added to
-as desired for new defaults or common usage patterns.
+**GPU / platform notes:** the committed `uv.lock` resolves one environment: Linux with CUDA 12.4. For a different platform or torch build, adjust `pyproject.toml`, then run `uv lock` and `uv sync` on that machine.
 
-Parameters can also be set on the command line. E.g. `python main.py --config-name=config-gat datamodule.batch_size=32` will run slower, but use less gpu memory. 
+**uv cache:** uv keeps its cache in your home directory by default. On clusters where the home directory is on a different filesystem from the repository, uv can't hard-link files from the cache. Set `UV_CACHE_DIR` to a directory on the same filesystem as the repository, e.g. `export UV_CACHE_DIR=$(pwd)/.cache`.
 
-Parameters from configs or commandline are handled via [hydra](https://hydra.cc/docs/intro/).
+## Quick start (synthetic demo data)
 
-### TxPert Predictions with a Checkpoint
-As TxPert Inference with a Checkpoint, except that it saves the predictions to disk, instead
-of evaluating them.
+`configs/config-demo.yaml` trains a small model on synthetic data in `data/demo/source/`. The demo data can be regenerated with `notebooks/make_dummy_data.ipynb`.
 
-Call with e.g.  
-```
-python main.py --config-name=gat mode=predict
-```
-The location of the results can be configured with the `save_dir` parameter 
-(default in the cache/prediction folder, with a subfolder of a name matching the task_type).
-
-This saves the data both in a format near to how the model processes is it, i.e. as the pickle file test_results.pkl with a dictionary including the following keys
-- 'pert_idxs': perturbation indices in graph
-- 'base_state': normalized control expression
-- 'output': predicted normalized perturbed expression
-- 'ground_truth': ground truth normalized perturbed expresion
-- 'pert_cond_names': string indicating the full cell type and perturbation to condition on, e.g. 'K562_SMG5+ctrl_1+1'
-- 'cell_types': cell type or line as appropriate
-- 'experimental_batches': batch id (e.g. gem group, plate, etc)
-
-For convenience and familiarity, it also saves anndata files for predictions, controls, and ground state.
-Note that these generally don't match observation ordering in the input file (it's a subsetset of the total, test only); hence exporting all three for comparability. 
-
-These files include the 'pert_cond_names', 'cell_types', and 'experimental_batches'
-from above, and additionally have a boolean 'control' column to distinguish control from
-non control cells as in the input. 
-
-### General Baseline
-We provide a "general" baseline that combines the mean control expression in the test cell-type with the mean perturbation-specific delta observed across training cell-types. If the perturbation is not in the training set, the global delta is used instead. To apply this baseline for the prediction of unseen perturbation effects, run the following command:
-```
-python main.py --config-name=config-baseline
+```bash
+uv run python main.py --config-name=config-demo
 ```
 
-For the prediction of perturbation effects in unseen cell types, use the option `--config-name=config-x-cell-baseline` instead.
+## Data
 
-### Experimental Reproducibility
-A second baseline characterizing the experimental reproducibility of the experiment is available using the following command:
+TxPert trains on your own `.h5ad` files through the **generic** data path. There
+is no dataset registry and no built-in dataset keys: you say which files to read
+and which `cell_line` labels in them are train and test.
+
+```bash
+uv run python main.py --config-name=config \
+  '++datamodule.data_paths=[/path/a.h5ad,/path/b.h5ad]' \
+  'datamodule.train_cell_types=[K562]' datamodule.test_cell_type=K562
 ```
-python main.py --config-name=config-baseline model.model_type=experimental_baseline +model.test_seen=0.5
+
+The input columns, the knowledge-graph coverage check, split options (including
+combinatorial perturbations) and caching are described in
+[`docs/GENERIC_DATA_ONBOARDING.md`](docs/GENERIC_DATA_ONBOARDING.md).
+
+### Public screens
+The paper's benchmarks are public genetic perturbation screens, which you can
+onboard the same way after downloading them:
+
+- `K562` and `RPE1` from [Replogle et al. (2022)](https://pubmed.ncbi.nlm.nih.gov/35688146/)
+- `hepg2` and `jurkat` from [Nadig et al. (2025)](https://www.nature.com/articles/s41588-025-02169-3)
+- the [Norman et al. (2019)](https://www.science.org/doi/10.1126/science.aax4438) combinatorial screen (GEO `GSE133344`), see [`configs/config-norman.yaml`](configs/config-norman.yaml)
+- [Adamson et al. (2016)](https://pubmed.ncbi.nlm.nih.gov/27984733/) and Dixit et al. (2016)
+
+**These runs will not reproduce the paper's numbers.** The paper's models were
+trained on data preprocessed with the GEARS metadata tables, the published
+splits and an HVG selection that transformed the data twice; the generic path
+computes its own splits (unless you pass `datamodule.split_path`), selects HVGs
+on the single-log data, and filters without those tables. For numbers that do
+reproduce exactly, use the released checkpoints and data below.
+
+Generic preprocessing follows GEARS
+([notebook](https://github.com/yhr91/GEARS_misc/blob/main/data/preprocessing/Replogle_2022_preprocess.ipynb))
+and CausalBench: it keeps perturbations with a differential-expression signal,
+normalizes library size to 4000 counts, applies log1p, and selects highly
+variable genes (5000 by default).
+
+- **Cross-cell-line runs:** each cell line is processed separately first. HVGs are then chosen from the intersection of the test cell line's HVGs and the genes measured in all training cell lines.
+- **Differential expression:** for evaluation, DE genes are computed per cell line. Perturbed cells are compared against control cells.
+
+### Knowledge graphs
+Three graph types are built in: `string`, `go_top_50` and `dense`. `go_top_50`
+ships with the repository; `string` is read from `$GSP_BASE_PATH/graphs/`, whose
+layout is described in [`docs/PATH_SETUP.md`](docs/PATH_SETUP.md). You can
+register your own graphs from CSV or parquet edge lists without code changes;
+see [`docs/GRAPH_REGISTRATION.md`](docs/GRAPH_REGISTRATION.md).
+
+## Running experiments
+
+Every config under `configs/` carries a `data_paths` placeholder; point it at
+your files, or override it on the command line as above.
+
+```bash
+uv run python main.py --config-name=config               # GAT on STRINGdb, unseen perturbations
+uv run python main.py --config-name=config-x-cell        # unseen cell line
+uv run python main.py --config-name=config-exphormer-mg  # Exphormer, multi-graph (STRINGdb + GO)
+uv run python main.py --config-name=config-norman        # combinatorial perturbations
 ```
 
-This will estimate the perturbation-wise mean across samples from a random subsample (here using 50% of the samples per perturbation).
+The test cell line is set with `datamodule.test_cell_type` and the training
+cell lines with `datamodule.train_cell_types`; both name values of the
+`cell_line` column in your files. Any parameter can be overridden on the command
+line through [Hydra](https://hydra.cc/docs/intro/), e.g.
+`datamodule.batch_size=32`.
 
+The paper's best models use additional proprietary knowledge graphs, which
+aren't part of this release. Multi-graph configs here use public graphs only, so
+their results will differ from the paper.
 
+To re-run the final evaluation of a trained model:
+```bash
+uv run python main.py checkpoint_path=<path/to/checkpoint> mode=test
+```
+
+To write predictions to disk instead of evaluating them, use `mode=predict`; see [Saving predictions](#saving-predictions).
+
+### Baselines
+The **general baseline** predicts the mean control expression of the test cell line plus the mean perturbation-specific delta seen across the training cell lines. For perturbations not seen in training, it falls back to the global delta.
+```bash
+uv run python main.py --config-name=config-baseline
+```
+
+The **experimental reproducibility** baseline predicts the per-perturbation mean from a random subsample of cells, here 50% of the cells for each perturbation:
+```bash
+uv run python main.py --config-name=config-baseline model.model_type=experimental_baseline +model.test_seen=0.5
+```
+
+### Development and debugging
+- `datamodule.debug=True` bypasses the preprocessing cache: the dataset is rebuilt from the h5ads and the result is not written back. Useful while changing preprocessing parameters, slower otherwise.
+- `training.epochs=1 training.check_val_every_n_epoch=1` keeps training to a minimum.
+
+## Released checkpoints
+The checkpoints and preprocessed K562 data released with the paper ([Zenodo record 15420279](https://zenodo.org/records/15420279)) have one config each under `configs/pretrained/`:
+
+| Config | Task | Model |
+|---|---|---|
+| `pretrained/K562_unseen_pert_gat` | unseen perturbations, K562 | GAT, STRING |
+| `pretrained/K562_unseen_pert_exphormer` | unseen perturbations, K562 | Exphormer, STRING |
+| `pretrained/K562_unseen_pert_exphormer_mg` | unseen perturbations, K562 | Exphormer, STRING + GO |
+| `pretrained/K562_unseen_cell_gat` | K562 as unseen cell line (trained on RPE1, HepG2, Jurkat) | GAT, STRING |
+| `pretrained/K562_unseen_pert_baseline`, `pretrained/K562_unseen_cell_baseline` | as above | mean baseline |
+
+```bash
+uv run python main.py --config-name=pretrained/K562_unseen_pert_gat
+```
+evaluates the checkpoint on its test split. The checkpoints are licensed under the Recursion Non-Commercial End User License Agreement (`license.pdf`); see the Zenodo record for the data licenses. The data and checkpoints (~2.7 GB download, ~11 GB extracted) are fetched on first use into `$TXPERT_PUBLIC_DATA_DIR` (default `$GSP_BASE_PATH/public_release`); once present, nothing is downloaded. The released data is loaded as is via `datamodule.datasource: preprocessed` (one ready-made h5ad plus a fixed split via `split_path`), with the GEARS perturbation vocabulary that the checkpoints were trained with.
+
+To apply a released checkpoint to **your own data**, the data has to be aligned to the checkpoint's fixed gene set, normalization and perturbation vocabulary first; this is different from onboarding a dataset for training. See [`docs/PRETRAINED_ON_NEW_DATA.md`](docs/PRETRAINED_ON_NEW_DATA.md).
+
+### Saving predictions
+```bash
+uv run python main.py --config-name=pretrained/K562_unseen_pert_gat mode=predict save_dir=<dir>
+```
+This also works with `checkpoint_path=...` for any other trained model; `save_dir` defaults to `<CACHE_DIR>/predictions/<dataset id>`. For the test split it writes:
+- `test_results.pkl`: a dict with `base_state` (normalized control expression), `output` (predicted normalized perturbed expression), `ground_truth`, `pert_idxs` (perturbation indices in the graph), `pert_cond_names` (e.g. `K562_SMG5+ctrl_1+1`), `cell_types` and `experimental_batches`.
+- `test_predictions.h5ad`, `test_ground_truth.h5ad`, `test_controls.h5ad`: the same as AnnData, one row per test cell, with `pert_cond_names`, `cell_types`, `experimental_batches` and a boolean `control` column in `obs`. Rows are aligned across the three files (not with the input file's order).
+
+## Code structure
+- **Predictor** (`gspp.predictor.PertPredictor`): the LightningModule. It handles training, testing and logging, and instantiates the model.
+- **Graphs** (`gspp.data.graphmodule.GSPGraph`): builds gene-gene graphs, the model's inductive bias, from the configured sources. The `graph` section of the config controls edge filtering, e.g. by weight threshold, percentile, or `top_k` per target gene.
+- **Model** (`gspp.models.gears_derivative.GSPP`): a GEARS-like model with two parts:
+  - a basal-state (control) model, from `gspp.models.basal_state_models`
+  - a perturbation model, from `gspp.models.pert_models`
+
+  To add a new perturbation model, implement it under `gspp/models/pert_models/` and register it in `PERT_MODEL_DICT` in `gspp/models/gears_derivative.py`. New control models are added the same way, through `BASAL_STATE_MODEL_DICT`.
+- **Data** (`gspp.data.datamodule.PertDataModule`): loading, preprocessing, caching and splits. The generic onboarding path lives in `gspp.data.generic`.
+
+The Python package is called `gspp` for historical reasons.
+
+## Development
+
+```bash
+uv sync --extra dev
+uv run pytest                 # full suite
+CI=1 uv run pytest            # what CI runs (skips the long training tests)
+uv run pre-commit install     # formatting / linting on commit
+```
+
+Some tests compare against golden files. Determinism tests may need `CUBLAS_WORKSPACE_CONFIG=:4096:8` on CUDA. To refresh the golden files after an intentional model change:
+```bash
+UPDATE_CONFIG_DEMO_GOLDEN=1 uv run pytest tests/test_config_demo_regression.py
+UPDATE_STATE_MATCHING_GOLDEN=1 uv run pytest tests/test_state_matching.py
+```
+
+Data validation can be turned on with `datamodule.use_validation=true`; see [`docs/DATA_VALIDATION.md`](docs/DATA_VALIDATION.md).
 
 ## Changelog
-- May 2025: initial release
+- May 2025: initial release (inference with checkpoints)
+- 2026: full training code and generic data onboarding
 
 ## License
-This work is licensed under [Recursion Non-Commercial End User License Agreement](./license.pdf)
+This work is licensed under the [Recursion Non-Commercial End User License Agreement](./license.pdf).

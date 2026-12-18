@@ -1,0 +1,24 @@
+# @package _global_
+# base + the TxPert model shared by the released checkpoints (pert_model set per checkpoint).
+defaults:
+  - base
+  - _self_
+
+model:
+  model_type: gears_derivate
+  no_basal_model: false
+  no_pert_model: false
+  hidden_dim: 512
+  latent_dim: 64
+  dropout: 0.2
+  use_batch_norm: true
+  use_layer_norm: false
+  omit_cntr: false
+  mse_weight: 1
+  slow_benchmark: false
+  cntr_model:
+    model_type: mlp
+    rank: 16
+    decode_latent: false
+    use_batch_norm: true
+    use_layer_norm: false

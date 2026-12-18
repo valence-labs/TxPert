@@ -1,0 +1,20 @@
+# @package _global_
+# Mean baseline on the released data, K562 as unseen cell line (no checkpoint).
+#   python main.py --config-name=pretrained/K562_unseen_cell_baseline
+defaults:
+  - base
+  - _self_
+
+task: K562_cross_cell_lines
+
+datamodule:
+  train_cell_types: [RPE1, hepg2, jurkat]
+
+model:
+  model_type: mean_baseline
+
+graph:
+  graph_cfg: {}
+
+mode: baseline
+checkpoint_path: null

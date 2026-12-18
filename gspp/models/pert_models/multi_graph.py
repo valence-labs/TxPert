@@ -107,6 +107,7 @@ class MGAT(nn.Module):
                 in_channels=in_dim,
                 out_channels=out_dim,
                 heads=heads[0],
+                concat=(aggregation == "concat"),
                 dropout=drop,
                 negative_slope=negative_slope,
                 add_self_loops=True,
@@ -115,12 +116,12 @@ class MGAT(nn.Module):
         )
 
         # Hidden layers
-        for l in range(1, num_hidden):
+        for layer_idx in range(1, num_hidden):
             if self.aggregation == "concat":
-                inf = hidden_dim * heads[l - 1]
+                inf = hidden_dim * heads[layer_idx - 1]
             else:
                 inf = hidden_dim
-            if l == num_hidden - 1:
+            if layer_idx == num_hidden - 1:
                 drop = 0.0
                 out_dim = output_dim
             else:
@@ -129,13 +130,16 @@ class MGAT(nn.Module):
                 GATv2Conv(
                     in_channels=inf,
                     out_channels=out_dim,
-                    heads=heads[l],
+                    heads=heads[layer_idx],
+                    concat=(self.aggregation == "concat"),
                     dropout=drop,
                     negative_slope=negative_slope,
                     add_self_loops=True,
                     bias=True,
                 )
             )
+
+            # print(f"Layer {l}: in_channels={inf}, out_channels={out_dim}, heads={heads[layer_idx]}")
 
         self.reset_parameters()
 
@@ -154,14 +158,10 @@ class MGAT(nn.Module):
         for i, layer in enumerate(self.layers):
             edge_index = edge_index.long()
 
+            # print(f"Layer {i} input shape: {h.shape}")
+            # print(f"Layer {i} is: {layer}")
             # GAT layer
             h = layer(h, edge_index)
-
-            # Attention aggregation
-            if self.aggregation == "concat":
-                h = h.flatten(1)
-            else:
-                h = h.mean(1)
 
             # Activation
             if self.activation is not None:
@@ -220,9 +220,9 @@ class MLStruct(torch.nn.Module):
 
     def reset_parameters(self):
         for cnl in self.cns:
-            for l in cnl:
-                l.apply(self.weight_reset)
-        self.cached_adjs = [None] * self.n_layers
+            for layer in cnl:
+                layer.apply(self.weight_reset)
+        self.cached_adjs = [None] * self.n_layers  # Reset cache
 
     def weight_reset(self, m):
         if isinstance(m, nn.Linear):
@@ -294,7 +294,8 @@ class MultiGraph(nn.Module):
         self.beta = 1.0
         self.graphs = []
         for g in graph.graph_dict.values():
-            edge_index, edge_weight, num_nodes = g
+            edge_index, edge_weight, pert2id = g
+            num_nodes = len(pert2id)
             self.graphs.append(
                 (
                     torch.Tensor(edge_index).to(device),
@@ -329,7 +330,7 @@ class MultiGraph(nn.Module):
                 f_dropout=self.f_dropout,
             )
 
-        self.struct_dim = args["phi_dim"]
+        self.struct_dim = args["phi_dim"]  #  TODO, double check vs node_dim
 
         # GNN component
         self.input_dim = args["input_dim"]
@@ -382,11 +383,17 @@ class MultiGraph(nn.Module):
             self.gnn_projections = nn.ModuleList()
             for _ in range(self.n_layers):
                 # Only need projection if dimensions differ
-                if self.gnn_dim != self.output_dim:
+                if (
+                    self.gnn_dim != self.output_dim
+                ):  # Changed from self.hidden_dim to self.output_dim
                     self.gnn_projections.append(
                         nn.Sequential(
-                            nn.Linear(self.gnn_dim, self.output_dim),
-                            nn.LayerNorm(self.output_dim),
+                            nn.Linear(
+                                self.gnn_dim, self.output_dim
+                            ),  # Changed from self.hidden_dim to self.output_dim
+                            nn.LayerNorm(
+                                self.output_dim
+                            ),  # Changed from self.hidden_dim to self.output_dim
                         )
                     )
                 else:
