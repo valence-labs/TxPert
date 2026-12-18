@@ -1,6 +1,7 @@
 import torch
 import numpy as np
 
+
 import gspp.constants as cs
 
 
@@ -24,11 +25,11 @@ def evaluate(loader, model, device, adata, id2pert):
     # condition        control batch cell_type dose_val      condition_name
     # UBL5+ctrl        0       25    K562      1+1            K562_UBL5+ctrl_1+1
     # so the following makes a mapping from e.g. 'K562_UBL5+ctrl_1+1' to 'UBL5+ctrl' style naming
+    # condition_name is "{cell_type}_{condition}_{dose}"; cell types may contain "_"
+    # (e.g. user-named cell lines on the generic path), so split from the right.
     for condition_name in np.unique(adata.obs[["condition_name"]]):
-        pert_name_cache[condition_name] = (
-            condition_name.split("_")[1],
-            condition_name.split("_")[-1],
-        )
+        _, condition, dose = condition_name.rsplit("_", 2)
+        pert_name_cache[condition_name] = (condition, dose)
 
     for batch in loader:
         with torch.no_grad():
@@ -42,6 +43,8 @@ def evaluate(loader, model, device, adata, id2pert):
             pred.append(p.cpu())
             truth.append(t.cpu())
             for itr, perts in enumerate(batch.pert_cond_names):
+                # perts is a gears-style perturbation name, e.g. K562_CACTIN+ctrl_1+1
+                # we will extract the perturbation +ctrl, e.g. CACTIN+ctrl
                 pert_name = pert_name_cache[perts][0]
                 dose = pert_name_cache[perts][1]
                 pert_cat.append(pert_name)

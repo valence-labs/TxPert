@@ -107,6 +107,7 @@ class MGAT(nn.Module):
                 in_channels=in_dim,
                 out_channels=out_dim,
                 heads=heads[0],
+                concat=(aggregation == "concat"),
                 dropout=drop,
                 negative_slope=negative_slope,
                 add_self_loops=True,
@@ -115,12 +116,12 @@ class MGAT(nn.Module):
         )
 
         # Hidden layers
-        for l in range(1, num_hidden):
+        for layer_idx in range(1, num_hidden):
             if self.aggregation == "concat":
-                inf = hidden_dim * heads[l - 1]
+                inf = hidden_dim * heads[layer_idx - 1]
             else:
                 inf = hidden_dim
-            if l == num_hidden - 1:
+            if layer_idx == num_hidden - 1:
                 drop = 0.0
                 out_dim = output_dim
             else:
@@ -129,7 +130,8 @@ class MGAT(nn.Module):
                 GATv2Conv(
                     in_channels=inf,
                     out_channels=out_dim,
-                    heads=heads[l],
+                    heads=heads[layer_idx],
+                    concat=(self.aggregation == "concat"),
                     dropout=drop,
                     negative_slope=negative_slope,
                     add_self_loops=True,
@@ -156,12 +158,6 @@ class MGAT(nn.Module):
 
             # GAT layer
             h = layer(h, edge_index)
-
-            # Attention aggregation
-            if self.aggregation == "concat":
-                h = h.flatten(1)
-            else:
-                h = h.mean(1)
 
             # Activation
             if self.activation is not None:
@@ -220,9 +216,9 @@ class MLStruct(torch.nn.Module):
 
     def reset_parameters(self):
         for cnl in self.cns:
-            for l in cnl:
-                l.apply(self.weight_reset)
-        self.cached_adjs = [None] * self.n_layers
+            for layer in cnl:
+                layer.apply(self.weight_reset)
+        self.cached_adjs = [None] * self.n_layers  # Reset cache
 
     def weight_reset(self, m):
         if isinstance(m, nn.Linear):
@@ -294,7 +290,8 @@ class MultiGraph(nn.Module):
         self.beta = 1.0
         self.graphs = []
         for g in graph.graph_dict.values():
-            edge_index, edge_weight, num_nodes = g
+            edge_index, edge_weight, pert2id = g
+            num_nodes = len(pert2id)
             self.graphs.append(
                 (
                     torch.Tensor(edge_index).to(device),
@@ -410,10 +407,7 @@ class MultiGraph(nn.Module):
             p: List of layer indices for cross-layer attention
             g_supra: Supra-adjacency matrix for GNN component
         """
-        # Get features from embedding layer
-        features = self.features(torch.arange(self.num_perts, device=self.device))
-
-        # Replicate features for each layer
+        # Features are looked up per layer below, over that layer's node count.
         features_list = []
         for graph in graphs:
             num_nodes = graph[2]  # Get actual number of nodes for this layer

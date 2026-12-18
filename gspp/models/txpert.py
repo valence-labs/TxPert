@@ -14,10 +14,11 @@ from gspp.models.basal_state_models.vae import VAE
 from gspp.models.basal_state_models.mlp import BasalMLP
 from gspp.models.basal_state_models.moe import MoE, MoA
 from gspp.models.pert_models.basic_gnn import GNN
-from gspp.models.pert_models.hybrid_wrapper import HybridWrapper
+from gspp.models.pert_models.node2vec import Node2VecModel
+from gspp.models.pert_models.simple_adjacency_map import SimpleAdjacencyMapModel
+from gspp.models.pert_models.node_feat_mlp import NodeFeatMLP
 from gspp.models.pert_models.multi_graph import MultiGraph
 from gspp.models.pert_models.exphormer import ExphormerModel
-
 
 BASAL_STATE_MODEL_DICT = {
     "vae": VAE,
@@ -29,7 +30,9 @@ BASAL_STATE_MODEL_DICT = {
 PERT_MODEL_DICT = {
     "mlp": MLP,
     "gnn": GNN,
-    "hybrid_wrapper": HybridWrapper,
+    "node2vec": Node2VecModel,
+    "simple_adjacency_map": SimpleAdjacencyMapModel,
+    "node-feat-mlp": NodeFeatMLP,
     "multilayer": MultiGraph,
     "exphormer": ExphormerModel,
 }
@@ -52,13 +55,12 @@ class TxPert(nn.Module):
         omit_cntr: bool = False,
         no_basal_model: bool = False,
         no_pert_model: bool = False,
-        pert_input_dim: int = None,
         device: str = "cpu",
         mse_weight: float = 1.0,
     ):
         super(TxPert, self).__init__()
         """
-        This type of model decomposes into two parts:
+        A model super class for models functioning similar to GEARS. This type of mode decomposes into two parts:
         1. Control model (one of BASAL_STATE_MODEL_DICT): A model that learns an intrinsic representation of the control.
         2. Perturbation model (one of PERT_MODEL_DICT): A model that learns the perturbation effect.
         A final decoder combines the information of both model parts into final prediction of perturbed expression.
@@ -67,7 +69,7 @@ class TxPert(nn.Module):
         Args:
             input_dim (int): Dimension of the input data.
             output_dim (int): Dimension of the output data.
-            graph (GSPGraph): Graph object containing the edge index and edge weight.
+            graph (GSPGraph): Graph object containing the edge index, edge weight and optional precomputed input node features.
             cntr_model_args (Dict[str, Any]): Arguments for the control model.
             pert_model_args (Dict[str, Any]): Arguments for the perturbation model.
             hidden_dim (int): Dimension of the hidden layers.
@@ -77,7 +79,7 @@ class TxPert(nn.Module):
             dropout (float): Dropout rate.
             omit_cntr (bool): Whether to omit the control when combining basal state and perturbation effect.
             device (str): Device to run the model on.
-            mse_weight (float): Weight of the MSE loss in the hybrid reconstruction loss.
+            mse_weight (float): Weight of the MSE loss in the combined (MSE + cosine) reconstruction loss.
         """
         self.mse_weight = mse_weight
 
@@ -89,7 +91,7 @@ class TxPert(nn.Module):
 
         self.adata_output_dim = adata_output_dim
 
-        # Basal/control model
+        # Control model
         if self.no_basal_model:
             self.cntr_model = None
         else:
@@ -106,6 +108,12 @@ class TxPert(nn.Module):
 
         # Perturbation model
         self.pert_model_type = pert_model_args.pop("model_type", "gnn")
+        self.pert_type = pert_model_args.pop("pert_type", "gene")
+        if self.pert_type != "gene":
+            raise ValueError(
+                f"Unknown perturbation type: {self.pert_type} (only 'gene' is supported)"
+            )
+
         self.pert_model = PERT_MODEL_DICT[self.pert_model_type](
             out_dim=latent_dim,
             graph=graph,
@@ -133,18 +141,11 @@ class TxPert(nn.Module):
         self.decoder = nn.Sequential(*decoder_layers_intrinsic)
 
         # Graph
-        if "hybrid" in self.pert_model_type:
-            self.edge_index, self.edge_weight = {}, {}
-            for graph_type, g in graph.graph_dict.items():
-                edge_index, edge_weight, _ = g
-
-                self.edge_index[graph_type] = torch.Tensor(edge_index).to(device)
-                self.edge_weight[graph_type] = torch.Tensor(edge_weight).to(device)
-
-        elif "multilayer" in self.pert_model_type:
+        if "multilayer" in self.pert_model_type:
             self.graphs = []
             for g in graph.graph_dict.values():
-                edge_index, edge_weight, num_nodes = g
+                edge_index, edge_weight, pert2id = g
+                num_nodes = len(pert2id)
                 self.graphs.append(
                     (
                         torch.Tensor(edge_index).to(device),
@@ -161,9 +162,10 @@ class TxPert(nn.Module):
                 self.graphs
             )
             self.g_supra = (supra_edge_index, supra_edge_weight, total_nodes)
-
         else:
-            edge_index, edge_weight, _ = next(iter(graph.graph_dict.values()))
+            edge_index, edge_weight, self.pert2id = next(
+                iter(graph.graph_dict.values())
+            )
             self.edge_index = torch.Tensor(edge_index).to(device)
             self.edge_weight = torch.Tensor(edge_weight).to(device)
 
@@ -198,7 +200,9 @@ class TxPert(nn.Module):
             # Perturbation model
             if self.pert_model_type == "multilayer":
                 z_p = self.pert_model.forward(
-                    graphs=self.graphs, p=self.p, g_supra=self.g_supra
+                    graphs=self.graphs,
+                    p=self.p,
+                    g_supra=self.g_supra,
                 )
             elif self.pert_model_type == "exphormer":
                 z_p = self.pert_model.forward()
@@ -213,6 +217,10 @@ class TxPert(nn.Module):
                 for p in perts:
                     if self.omit_cntr and p in [-1, CONTROL_LABEL]:
                         continue
+
+                    # TODO: Temporary fix for inconsistent control representation
+                    if p == "ctrl":
+                        p = -1
 
                     if self.pert_model.use_cntr or self.pert_model.cat_cntr:
                         self.pert_z[i] = self.pert_z[i] + z_p[p][i]
@@ -259,7 +267,7 @@ class TxPert(nn.Module):
 
     def reconstruction_loss(self, x_hat, x):
         """
-        Computes a hybrid reconstruction loss (MSE + cossim) between the predicted and the target expression.
+        Computes a combined reconstruction loss (MSE + cossim) between the predicted and the target expression.
         """
         mse_loss = F.mse_loss(x_hat, x, reduction="mean")
         cos_loss = 1 - F.cosine_similarity(x_hat, x, dim=-1).mean()
@@ -276,7 +284,6 @@ class TxPert(nn.Module):
         """
         Create supra-adjacency matrix for multilayer GNN.
         """
-        device = graphs[0][0].device
         nodes_per_layer = [g[2] for g in graphs]
         total_nodes = sum(nodes_per_layer)
 

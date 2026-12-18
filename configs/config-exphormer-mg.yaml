@@ -1,3 +1,7 @@
+wandb:
+  name: TxPert
+  project: TxPert
+
 model:
   model_type: txpert
   no_basal_model: false
@@ -19,6 +23,7 @@ model:
     use_layer_norm: false
 
   pert_model:
+    pert_type: gene
     model_type: exphormer
     layer_type: exphormer_w_mpnn
     num_layers: 4
@@ -35,21 +40,37 @@ model:
     pos_enc: none
     union_edge_type: multihot
     edge_feat_map_type: linear
+    gate_v: false
 
 datamodule:
-  mode: ${mode}
-  task_type: K562_single_cell_line
+  datasource: generic
+  data_paths:
+    - /path/to/your_screen.h5ad  # obs: gene_name, is_control, batch_num, cell_line
   match_cntr: true
   avg_cntr: true
   batch_size: 64
+  xtraining_strategy: train_together_implicit
+  test_cell_type: K562  # must match obs["cell_line"] in your files
+  train_cell_types: ${datamodule.test_cell_type}
+  combine_strategy: intersect # intersect, impute_zero, impute_lowest
+  hvg_number: 5000
+  target_sum: 4000
+  min_cells: 25
+  min_de_genes: 50
+  # The public K562/RPE1/HepG2/Jurkat screens are CRISPRi, so their targets go
+  # down. Run once with null and read the reported median target change if you
+  # are unsure which way your own screen moves.
+  pert_effect_filter: knockdown
+  min_pert_effect: 0.30
   embed_cntr: true
+  test_split: 0
+  use_cache: true
+  n_jobs_preprocessing: 4
+  debug: false
   obsm_key: raw
-  train_cell_types: null
-  val_cell_type: null
-  test_cell_type: null
-  suppress_cell_type_validation: false
 
 graph:
+  feat_types: []
   graph_cfg:
     graph0:
       graph_type: string
@@ -57,14 +78,27 @@ graph:
       norm_weights: true
       mode: top_20
     graph1:
-      graph_type: go
+      graph_type: go_top_50
       reduce2perts: true
       norm_weights: false
       mode: top_20
 
-seed: 1
-match_cntr_for_eval: true
+training:
+  seed: 1
+  epochs: 50
+  lr: 0.001
+  min_lr: 0.0
+  lr_scheduler:
+    type: cosine
+    warmup_epochs: 5
+    total_epochs: ${training.epochs}
+  weight_decay: 0.0
+  check_val_every_n_epoch: 1
+  checkpoint:
+    save_top_k: 0
+    every_n_epochs: 5
+    save_last: false
+  run_val_on_train_data: false
 
-mode: inference
-checkpoint_name: K562_unseen_pert_exphormer_mg.ckpt
-save_dir: ./cache/predictions/K562_unseen_pert_exphormer_mg
+mode: train
+checkpoint_path: null

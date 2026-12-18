@@ -1,0 +1,15 @@
+# @package _global_
+# Mean baseline on the released data, unseen perturbations in K562 (no checkpoint).
+#   python main.py --config-name=pretrained/K562_unseen_pert_baseline
+defaults:
+  - base
+  - _self_
+
+model:
+  model_type: mean_baseline
+
+graph:
+  graph_cfg: {}
+
+mode: baseline
+checkpoint_path: null

@@ -1,0 +1,100 @@
+wandb:
+  name: TxPert
+  project: TxPert
+
+model:
+  model_type: txpert
+  no_basal_model: false
+  no_pert_model: false
+  hidden_dim: 512
+  latent_dim: 64
+  dropout: 0.2
+  use_batch_norm: true
+  use_layer_norm: false
+  omit_cntr: false
+  mse_weight: 1
+  slow_benchmark: false 
+  
+  cntr_model:
+    model_type: mlp
+    rank: 16
+    decode_latent: false
+    use_batch_norm: true
+    use_layer_norm: false
+
+  pert_model:
+    pert_type: gene
+    model_type: gnn
+    layer_type: gat_v2
+    num_layers: 4
+    hidden_dim: 128
+    skip: skip_cat
+    dropout: 0.2
+    num_heads: 2
+    concat: true
+    add_self_loops: true
+    use_edge_weight: false
+
+datamodule:
+  datasource: generic
+  data_paths:
+    - /path/to/your_screen.h5ad  # obs: gene_name, is_control, batch_num, cell_line
+  match_cntr: true
+  avg_cntr: true
+  batch_size: 64
+  xtraining_strategy: train_together_implicit
+  test_cell_type: K562  # must match obs["cell_line"] in your files
+  train_cell_types: ${datamodule.test_cell_type}
+  combine_strategy: intersect # intersect, impute_zero, impute_lowest, preprocessed
+  hvg_number: 5000
+  target_sum: 4000
+  min_cells: 25
+  min_de_genes: 50
+  # The public K562/RPE1/HepG2/Jurkat screens are CRISPRi, so their targets go
+  # down. Run once with null and read the reported median target change if you
+  # are unsure which way your own screen moves.
+  pert_effect_filter: knockdown
+  min_pert_effect: 0.30
+  # Only used when conditions name more than one gene ("A+B"); see
+  # docs/GENERIC_DATA_ONBOARDING.md. Neither of these is test_size.
+  combo_gene_test_fraction: 0.167
+  combo_test_fraction: 0.25
+  embed_cntr: true
+  test_split: 0
+  use_cache: true
+  n_jobs_preprocessing: 4
+  debug: false
+  obsm_key: raw
+
+graph:
+  feat_types: []
+  graph_cfg:
+    graph1:
+      graph_type: string
+      reduce2perts: true
+      norm_weights: false
+      mode: top_20
+      p_downsample: 1.0
+      # random_seed: 42
+      p_rewire_src: 0.0
+      p_rewire_tgt: 0.0
+
+training:
+  seed: 1
+  epochs: 60
+  lr: 0.001
+  lr_scheduler:
+    type: cosine
+    warmup_epochs: 5
+    total_epochs: ${training.epochs}
+  weight_decay: 0.0
+  check_val_every_n_epoch: 1
+  checkpoint:
+    save_top_k: 0
+    every_n_epochs: 5
+    save_last: false
+  run_val_on_train_data: false
+  match_cntr_for_eval: true
+
+mode: train
+checkpoint_path: null

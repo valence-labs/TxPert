@@ -1,0 +1,62 @@
+# Example config showing ad-hoc custom graph registration
+#
+# Usage: python main.py --config-name=config-custom-graph-example
+#
+# This demonstrates how to register and use custom graph types without
+# editing graphmodule.py or creating a separate registration system
+
+
+wandb:
+  name: Custom-Graph-Example
+  project: TxPert
+
+model:
+  model_type: txpert
+  # ... rest of model config ...
+
+datamodule:
+  datasource: generic
+  data_paths:
+    - /path/to/your_screen.h5ad  # obs: gene_name, is_control, batch_num, cell_line
+  train_cell_types: [K562]       # must match obs["cell_line"] in your files
+  test_cell_type: RPE1
+  batch_size: 64
+  use_cache: true
+  hvg_number: 5000
+  target_sum: 4000
+  min_cells: 25
+  min_de_genes: 50
+  # ... rest of datamodule config ...
+
+graph:
+
+  # Ad-hoc register custom graph types
+  custom_graphs:
+    my_ppi_network:
+      format: csv  # csv, parquet, pickle, or pickle_large
+      path: /path/to/my_ppi_network.csv
+      reduce2perts: true  # Only keep edges between perturbation genes
+      norm_weights: false
+      mode: top_100  # Keep top 100 edges per target gene
+
+    my_coexpression:
+      format: parquet
+      path: /path/to/coexpression_network.parquet
+      reduce2perts: true
+      mode: percentile_95  # Keep top 5% of edges
+
+  # Use custom graphs (can mix with built-in types like 'string', 'go', etc.)
+  graph_cfg:
+    graph1:
+      graph_type: my_ppi_network
+      # Optional: override config-level parameters
+      reduce2perts: true
+
+    graph2:
+      graph_type: string  # Built-in graph type
+      reduce2perts: true
+
+training:
+  seed: 1
+  epochs: 10
+  # ... rest of training config ...

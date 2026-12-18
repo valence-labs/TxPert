@@ -1,0 +1,40 @@
+# @package _global_
+# Shared settings for evaluating the released TxPert checkpoints on the released
+# K562 data (Zenodo record 15420279). Data and checkpoints are fetched on first use
+# into $TXPERT_PUBLIC_DATA_DIR (default: $GSP_BASE_PATH/public_release).
+# Not used directly: select one of the configs next to this file.
+download_public_data: true
+task: K562_single_cell_line  # folder of the released data to evaluate on
+
+wandb:
+  name: TxPert-pretrained
+  project: TxPert
+  mode: disabled  # set to online/offline to log
+
+datamodule:
+  datasource: preprocessed
+  data_paths:
+    - ${public_data:${task}/de_adata_test.h5ad}
+  split_path: ${public_data:${task}/splits}
+  test_cell_type: K562
+  train_cell_types: [K562]
+  xtraining_strategy: train_together_implicit
+  match_cntr: true
+  avg_cntr: true
+  batch_size: 64
+  embed_cntr: true
+  obsm_key: raw
+
+graph:
+  feat_types: []  # graph_cfg: set per checkpoint
+
+training:
+  seed: 1
+  epochs: 1
+  lr: 0.001
+  weight_decay: 0.0
+  check_val_every_n_epoch: 1
+  match_cntr_for_eval: true
+
+mode: test  # or predict: save predictions (pickle + h5ad) to save_dir
+save_dir: null  # predict mode; default <CACHE_DIR>/predictions/<dataset id>

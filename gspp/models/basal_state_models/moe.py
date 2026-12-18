@@ -153,7 +153,6 @@ class MoA(nn.Module):
         x = self.drop1(x)
         x = self.fc2(x, coef)
         x = self.drop2(x)
-
         return x, 0, 0
 
 

@@ -13,14 +13,28 @@ from tqdm import tqdm
 
 import gspp.constants as cs
 
-
 # Pre-cache means of control, perts
 # Global dictionary to store mean control values
 CELL_TYPE_MEAN_CONTROL: Dict[str, np.ndarray] = {}
 PERT_MEANS: Dict[str, pd.DataFrame] = {}
 
 
-# TODO, the gloabl mean should be phased-out, but before doing so having 1:1 numbers
+def reset_metric_caches() -> None:
+    """Drop the cached control and perturbation means.
+
+    Both caches are keyed by cell type alone, so they are only valid for one
+    dataset: the same cell line preprocessed differently (a different HVG set,
+    a different gene order) would silently reuse the first run's values and
+    report deltas against the wrong baseline. A single training run is
+    unaffected, but anything that trains more than once in one process -- the
+    regression tests, a sweep driven from Python -- has to clear them in
+    between. ``main.train`` calls this at the start of every run.
+    """
+    CELL_TYPE_MEAN_CONTROL.clear()
+    PERT_MEANS.clear()
+
+
+# TODO, the global mean should be phased-out, but before doing so having 1:1 numbers
 # from control matched vs global control is interesting; hence leaving for the moment
 def compute_mean_control(adata, cell_type: str):
     """calculates and caches the mean control for each batch
@@ -141,7 +155,7 @@ def register_metric(
     return decorator
 
 
-@register_metric("pearson", training=False, slow=True)
+@register_metric("pearson", training=True, testing=True)
 def pearson(
     pred: np.ndarray,
     truth: np.ndarray,
@@ -175,7 +189,7 @@ def pearson_sample(
     return p
 
 
-@register_metric("r2", training=False, slow=True)
+@register_metric("r2", training=True, testing=True)
 def r2(
     pred: np.ndarray,
     truth: np.ndarray,
@@ -207,7 +221,7 @@ def r2_sample(
     return p
 
 
-@register_metric("mse", training=False, slow=True)
+@register_metric("mse", training=True, testing=True)
 def mse_metric(
     pred: np.ndarray,
     truth: np.ndarray,
@@ -236,7 +250,7 @@ def pearson_delta(
     return val
 
 
-@register_metric("spearman_delta", training=False, slow=True)
+@register_metric("spearman_delta", training=True, testing=True)
 def spearman_delta(
     pred: np.ndarray,
     truth: np.ndarray,
@@ -340,23 +354,6 @@ class BreakdownAssayedMetric:
         )
 
 
-class PharosBreakdown(BreakdownAssayedMetric):
-    def __init__(self, metric_name: str, kl: int, *args, **kwargs):
-        super().__init__(metric_name, *args, **kwargs)
-        self.kl = kl
-
-    def mask(self, cell_type, adata, pert, dose: str):
-        return adata.uns["pharos"] == self.kl
-
-
-# slight special handling for pharos breakdowns
-pharoses = {
-    f"pearson_delta_kl{kl}": PharosBreakdown("pearson_delta", kl) for kl in range(4)
-}
-for key, val in pharoses.items():
-    register_metric(key, slow=True)(val)
-
-
 class DEBreakdown(BreakdownAssayedMetric):
     def __init__(self, metric_name: str, num_de_genes: int, *args, **kwargs):
         super().__init__(metric_name, *args, **kwargs)
@@ -381,7 +378,7 @@ de_breakdowns = {
 
 
 for key, val in de_breakdowns.items():
-    register_metric(key, slow=True)(val)
+    register_metric(key, testing=True)(val)
 
 
 class RetrievalMetric:
@@ -455,18 +452,11 @@ def metrics_calculation(
     """
     Generates generic metrics for a given results.
     Args:
-            results (dict): {
-                    pred: predictions,
-                    truth: ground truth,
-                    pred_cat: condition categories,
-                    pred_de: differentially expressed genes,
-                    truth_de: differentially expressed genes,
-                    cell_type: cell types,
-                    pert_cat: perturbation categories,
-                }
+            results (dict): {pred: predictions, truth: ground truth, pred_cat: condition categories,
+                                            pred_de: differentially expressed genes, truth_de: differentially expressed genes,
+                                    cell_type: cell types, pert_cat: perturbation categories}
             metrics_list (list of str): List of metric names to compute.
             adata: AnnData object containing the dataset.
-            match_cntr: bool, whether to match control
     Returns:
             metrics (dict): {metric_name: metric_value}
             metrics_pert (dict): {perturbation: {metric_name: metric_value}}
@@ -488,6 +478,7 @@ def metrics_calculation(
         print(f"running {metric_name}")
         for pert in tqdm(np.unique(results[cs.RES_PERT_CAT])):
             for dose in np.unique(results[cs.RES_DOSE_CAT]):
+                # Cells whose perturbation and dose both match.
                 p_d_mask = np.logical_and(
                     results[cs.RES_PERT_CAT] == pert, results[cs.RES_DOSE_CAT] == dose
                 )
@@ -529,6 +520,7 @@ def metrics_calculation(
                         results[cs.RES_PRED][p_d_ct_mask],
                         results[cs.RES_TRUTH][p_d_ct_mask],
                         cell_type,
+                        # batches IDs converted to strings, to avoid having to deal with categorical in compute_mean_control function
                         control,
                         adata,
                         pert,
@@ -571,9 +563,10 @@ def log_metrics(
 
         for name, pert_list in subgroup["test_subgroup"].items():
             for pert in pert_list:
+                if pert not in metrics_pert:  # e.g. dropped (not in the vocabulary)
+                    continue
                 for m, res in metrics_pert[pert].items():
-                    if pert in metrics_pert.keys():
-                        subgroup_analysis[name][m].append(res)
+                    subgroup_analysis[name][m].append(res)
 
         for name, result in subgroup_analysis.items():
             for m in result.keys():
