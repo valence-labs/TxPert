@@ -1,0 +1,36 @@
+# @package _global_
+# Released checkpoint: Exphormer on STRING, unseen perturbations in K562.
+#   python main.py --config-name=pretrained/K562_unseen_pert_exphormer [mode=predict]
+defaults:
+  - base_txpert
+  - _self_
+
+model:
+  pert_model:
+    pert_type: gene
+    model_type: exphormer
+    layer_type: exphormer_w_mpnn
+    num_layers: 4
+    hidden_dim: 128
+    skip: skip_cat
+    dropout: 0.1
+    num_heads: 2
+    concat: true
+    add_self_loops: true
+    expander_degree: 3
+    add_reverse_edges: true
+    use_edge_weight: false
+    use_struc_feat: false
+    pos_enc: none
+    union_edge_type: multihot
+    edge_feat_map_type: linear
+
+graph:
+  graph_cfg:
+    graph1:
+      graph_type: string
+      reduce2perts: true
+      norm_weights: false
+      mode: top_20
+
+checkpoint_path: ${public_data:checkpoints/K562_unseen_pert_exphormer.ckpt}

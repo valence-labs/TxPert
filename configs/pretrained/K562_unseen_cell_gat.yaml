@@ -1,0 +1,37 @@
+# @package _global_
+# Released checkpoint: GAT on STRING, K562 as unseen cell line (trained on RPE1, HepG2, Jurkat).
+#   python main.py --config-name=pretrained/K562_unseen_cell_gat [mode=predict]
+defaults:
+  - base_txpert
+  - _self_
+
+task: K562_cross_cell_lines
+
+datamodule:
+  train_cell_types: [RPE1, hepg2, jurkat]
+
+model:
+  no_basal_model: true  # this checkpoint has no basal-state model
+  pert_model:
+    pert_type: gene
+    model_type: gnn
+    layer_type: gat_v2
+    num_layers: 4
+    hidden_dim: 128
+    skip: skip_cat
+    dropout: 0.0
+    num_heads: 2
+    concat: true
+    add_self_loops: true
+    use_edge_weight: false
+    use_struc_feat: false
+
+graph:
+  graph_cfg:
+    graph1:
+      graph_type: string
+      reduce2perts: true
+      norm_weights: false
+      mode: top_20
+
+checkpoint_path: ${public_data:checkpoints/K562_unseen_cell_gat.ckpt}

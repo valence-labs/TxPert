@@ -1,0 +1,113 @@
+# Norman et al. 2019 (Science) combinatorial screen in K562, through the **generic**
+# data path. Combinations are written "A+B" in obs["gene_name"]; see
+# docs/GENERIC_DATA_ONBOARDING.md for how to convert the raw labels (GEO GSE133344
+# uses "A_B") and for what the computed combination-aware split does.
+#
+# Point datamodule.data_paths at your converted h5ad. To reproduce the GEARS splits
+# instead of computing one, set datamodule.split_path to a directory holding
+# train_test_split.pkl and subgroup.pkl.
+#
+# Run from repo root:  uv run python main.py --config-name=config-norman
+
+wandb:
+  name: GSPP
+  project: TxPert
+
+model:
+  model_type: gears_derivate
+  no_basal_model: false
+  no_pert_model: false
+  hidden_dim: 512
+  latent_dim: 64
+  dropout: 0.2
+  use_batch_norm: true
+  use_layer_norm: false
+  omit_cntr: false
+  mse_weight: 1
+  slow_benchmark: false 
+  
+  cntr_model:
+    model_type: mlp
+    rank: 16
+    decode_latent: false
+    use_batch_norm: true
+    use_layer_norm: false
+
+  pert_model:
+    pert_type: gene
+    model_type: exphormer
+    layer_type: exphormer_w_mpnn
+    num_layers: 4
+    hidden_dim: 128
+    skip: skip_cat
+    dropout: 0.1
+    num_heads: 2
+    concat: true
+    add_self_loops: true
+    expander_degree: 3
+    add_reverse_edges: false
+    use_edge_weight: false
+    use_struc_feat: false
+    pos_enc: none
+    union_edge_type: multihot
+    edge_feat_map_type: linear
+    # gate_v: true
+
+datamodule:
+  datasource: generic
+  data_paths:
+    - /path/to/norman_2019_k562.h5ad  # obs: gene_name ("A+B"), is_control, batch_num, cell_line
+  # split_path: /path/to/gears/norman/splits  # optional: the published GEARS split
+  match_cntr: true
+  avg_cntr: true
+  batch_size: 64
+  xtraining_strategy: train_together_implicit
+  test_cell_type: K562  # must match obs["cell_line"] in your file
+  train_cell_types: ${datamodule.test_cell_type}
+  combine_strategy: intersect
+  hvg_number: 5000
+  target_sum: 4000
+  min_cells: 25
+  min_de_genes: 50
+  escaper_filter: knockdown  # every target of a combination must respond
+  # Combination-aware split sizing (these are not test_size; see
+  # docs/GENERIC_DATA_ONBOARDING.md). Raising the first grows unseen_single and
+  # combo_seen0; raising the second grows combo_seen2.
+  combo_gene_test_fraction: 0.167
+  combo_test_fraction: 0.25
+  embed_cntr: true
+  test_split: 0
+  use_cache: true
+  n_jobs_preprocessing: 4
+  debug: false
+  obsm_key: raw
+
+graph:
+  graph_cfg:
+    graph1:
+      graph_type: go_top_50
+      reduce2perts: true
+      norm_weights: true
+      mode: top_20
+      p_downsample: 1.0
+      seed_downsample: 42
+
+training:
+  seed: 1
+  epochs: 50
+  lr: 0.001
+  min_lr: 0.0
+  lr_scheduler:
+    type: cosine
+    warmup_epochs: 5
+    total_epochs: ${training.epochs}
+  weight_decay: 0.0
+  check_val_every_n_epoch: 1
+  checkpoint:
+    save_top_k: 0
+    every_n_epochs: 5
+    save_last: false
+  run_val_on_train_data: false
+
+mode: train
+checkpoint_path: null

@@ -1,0 +1,31 @@
+# @package _global_
+# Released checkpoint: GAT on STRING, unseen perturbations in K562.
+#   python main.py --config-name=pretrained/K562_unseen_pert_gat [mode=predict]
+defaults:
+  - base_txpert
+  - _self_
+
+model:
+  pert_model:
+    pert_type: gene
+    model_type: gnn
+    layer_type: gat_v2
+    num_layers: 4
+    hidden_dim: 128
+    skip: skip_cat
+    dropout: 0.2
+    num_heads: 2
+    concat: true
+    add_self_loops: true
+    use_edge_weight: false
+    use_struc_feat: false
+
+graph:
+  graph_cfg:
+    graph1:
+      graph_type: string
+      reduce2perts: true
+      norm_weights: false
+      mode: top_20
+
+checkpoint_path: ${public_data:checkpoints/K562_unseen_pert_gat.ckpt}

@@ -1,0 +1,6 @@
+{
+  "kl_div_intrinsic": 0.0,
+  "recon_loss": 1.8905318975448608,
+  "test_pearson_delta": 0.47239169478416443,
+  "val_pearson_delta": 0.4220794141292572
+}
