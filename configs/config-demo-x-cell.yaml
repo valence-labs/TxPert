@@ -1,0 +1,104 @@
+# Tiny synthetic demo, cross-cell-line: the three synthetic h5ads in
+# data/demo/source/, read by explicit path, training on two cell lines and
+# testing on a third. A few seconds end to end.
+#
+# Run from repo root:  uv run python main.py --config-name=config-demo-x-cell
+
+wandb:
+  name: TxPert-demo-xcell
+  project: TxPert
+
+model:
+  model_type: txpert
+  no_basal_model: false
+  no_pert_model: false
+  hidden_dim: 64
+  latent_dim: 16
+  dropout: 0.1
+  use_batch_norm: true
+  use_layer_norm: false
+  omit_cntr: false
+  mse_weight: 1
+  slow_benchmark: false
+
+  cntr_model:
+    model_type: mlp
+    rank: 8
+    decode_latent: false
+    use_batch_norm: true
+    use_layer_norm: false
+
+  pert_model:
+    pert_type: gene
+    model_type: gnn
+    layer_type: gat_v2
+    num_layers: 2
+    hidden_dim: 32
+    skip: skip_cat
+    dropout: 0.1
+    num_heads: 2
+    concat: true
+    add_self_loops: true
+    use_edge_weight: false
+    use_struc_feat: false
+
+datamodule:
+  datasource: generic
+  data_paths:
+    - data/demo/source/AAA.h5ad
+    - data/demo/source/BBB.h5ad
+    - data/demo/source/CCC.h5ad
+  cache_dir: data/demo/cache-generic
+  pert_effect_filter: null  # the demo perturbations do not target measured genes
+  match_cntr: false
+  avg_cntr: false
+  batch_size: 8
+  xtraining_strategy: train_together_implicit
+  test_cell_type: AAA
+  train_cell_types:
+    - BBB
+    - CCC
+  combine_strategy: intersect
+  hvg_number: 50
+  target_sum: 400
+  min_cells: 3
+  min_de_genes: 0
+  embed_cntr: true
+  test_split: 0
+  use_cache: true
+  n_jobs_preprocessing: 1
+  debug: false
+  obsm_key: raw
+
+graph:
+  graph_cfg:
+    graph1:
+      graph_type: dense
+      reduce2perts: true
+      norm_weights: false
+      mode: top_20
+      p_downsample: 1.0
+      p_rewire_src: 0.0
+      p_rewire_tgt: 0.0
+
+training:
+  seed: 1
+  epochs: 3
+  precision: bf16-mixed
+  accumulate_grad_batches: 2
+  lr: 0.01
+  lr_scheduler:
+    type: cosine
+    warmup_epochs: 1
+    total_epochs: ${training.epochs}
+  weight_decay: 0.0
+  check_val_every_n_epoch: 1
+  checkpoint:
+    save_top_k: 0
+    every_n_epochs: 1
+    save_last: true
+  run_val_on_train_data: false
+  match_cntr_for_eval: true
+
+mode: train
+checkpoint_path: null

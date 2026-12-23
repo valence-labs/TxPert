@@ -1,5 +1,12 @@
-from typing import Dict, Union
-import sys
+"""
+Data utilities for perturbation prediction.
+
+Parts of this module are adapted from GEARS:
+https://github.com/snap-stanford/GEARS
+See function-level docstrings for specific attributions.
+"""
+
+from typing import List, Dict, Union, Optional
 import warnings
 from pathlib import Path
 from dataclasses import dataclass
@@ -10,15 +17,33 @@ import torch
 import numpy as np
 import scanpy as sc
 import pandas as pd
-from tqdm import tqdm
-from loguru import logger
+from scipy import sparse
 
-import gspp.constants as cs
+from gspp.constants import (
+    GENE_NAME,
+    CONDITION_NAME,
+    CONTROL,
+    CONDITION,
+    DOSE,
+    CELL_TYPE,
+    IS_CONTROL,
+    BATCH,
+    BATCH_RAW,
+    CONTROL_LABEL,
+)
+
+# Re-exported for existing callers: these names are imported from here by
+# datamodule.py, generic.py and the tests, so ruff's "unused import" is wrong.
+from gspp.data.pert_labels import (
+    canonicalize_condition,
+    canonicalize_pert_label,  # noqa: F401
+    looks_like_a_control_name,
+    split_pert_targets,  # noqa: F401
+)
+from gspp.data.pert_handler import PerturbationHandler
 
 warnings.filterwarnings("ignore")
 
-logger.remove()
-logger.add(sys.stdout, level="INFO")
 
 sc.settings.verbosity = 0
 
@@ -74,22 +99,6 @@ def collate_fn(batch) -> Payload:
     )
 
 
-def add_huvec_metadata(adata: sc.AnnData) -> None:
-    """
-    Add metadata to adata object for HUVEC dataset
-
-    Args:
-        adata: AnnData object
-    """
-    metadata_base_path = Path(
-        "/mnt/ps/home/CORP/shawn.whitfield/project/outgoing/data/perturbseq/internal/"
-    )
-    obs = pd.read_parquet(metadata_base_path / "internal_huvec_raw_obs.parquet")
-    var = pd.read_parquet(metadata_base_path / "internal_huvec_raw_var.parquet")
-    adata.obs = obs
-    adata.var = var
-
-
 def calculate_de_for_eval(adata: sc.AnnData) -> sc.AnnData:
     """
     Calculate DEGs for evaluation
@@ -109,6 +118,9 @@ def get_DE_genes(adata: sc.AnnData, skip_calc_de: bool = False) -> sc.AnnData:
     """
     Get DE genes
 
+    Adapted from GEARS: https://github.com/snap-stanford/GEARS
+    Original implementation in gears/data_utils.py
+
     Args:
         adata: AnnData object
         skip_calc_de: Whether to skip DE calculation
@@ -119,9 +131,9 @@ def get_DE_genes(adata: sc.AnnData, skip_calc_de: bool = False) -> sc.AnnData:
     if not skip_calc_de:
         _rank_genes_groups_by_cov(
             adata,
-            groupby=cs.CONDITION_NAME,
-            covariate=cs.CELL_TYPE,
-            control_group=f"{cs.CONTROL_LABEL}_1",
+            groupby=CONDITION_NAME,
+            covariate=CELL_TYPE,
+            control_group=f"{CONTROL_LABEL}_1",
             n_genes=len(adata.var),
             key_added="rank_genes_groups_cov_all",
         )
@@ -131,6 +143,9 @@ def get_DE_genes(adata: sc.AnnData, skip_calc_de: bool = False) -> sc.AnnData:
 def get_dropout_non_zero_genes(adata: sc.AnnData) -> sc.AnnData:
     """
     Get dropout and non-zero genes
+
+    Adapted from GEARS: https://github.com/snap-stanford/GEARS
+    Original implementation in gears/data_utils.py
 
     Args:
         adata: AnnData object
@@ -151,10 +166,10 @@ def get_dropout_non_zero_genes(adata: sc.AnnData) -> sc.AnnData:
     mean_expression = np.array(list(condition2mean_expression.values())).reshape(
         len(adata.obs.condition.unique()), adata.X.toarray().shape[1]
     )
-    ctrl = mean_expression[np.where(pert_list == cs.CONTROL_LABEL)[0]]
+    ctrl = mean_expression[np.where(pert_list == CONTROL_LABEL)[0]]
 
     # in silico modeling and upperbounding
-    pert_full_id2pert = dict(adata.obs[[cs.CONDITION_NAME, cs.CONDITION]].values)
+    pert_full_id2pert = dict(adata.obs[[CONDITION_NAME, CONDITION]].values)
 
     gene_id2idx = dict(zip(adata.var.index.values, range(len(adata.var))))
     gene_idx2id = dict(zip(range(len(adata.var)), adata.var.index.values))
@@ -200,6 +215,216 @@ def get_dropout_non_zero_genes(adata: sc.AnnData) -> sc.AnnData:
     return adata
 
 
+# Name scanpy's DE reference group goes by in a temporary obs column. Datasets
+# label their controls in their own way, so the group is built from the control
+# column rather than requiring every dataset to be renamed to match. The name is
+# internal to that column and never reaches the data.
+DE_CONTROL_GROUP = "control"
+DE_GROUP_COL = "_de_group"
+
+
+def de_group_column(adata, pert_col: str) -> pd.Series:
+    """Grouping for ``rank_genes_groups``: perturbation labels, controls merged.
+
+    scanpy needs its ``reference`` to be one named group, which is the only
+    reason controls need a shared name at all. Building it here keeps the
+    dataset's own labels intact.
+    """
+    is_control = control_mask(adata)
+    if not is_control.any():
+        raise ValueError(
+            f"No control cells to run DE against: {IS_CONTROL!r} is False everywhere."
+        )
+    groups = adata.obs[pert_col].astype(str).where(~is_control, DE_CONTROL_GROUP)
+    claimed = sorted(
+        {g for g in groups[~is_control].unique() if looks_like_a_control_name(g)}
+    )
+    if claimed:
+        raise ValueError(
+            f"Non-control cells carry the control labels {claimed} in {pert_col!r}; "
+            f"{IS_CONTROL} and {pert_col} disagree about which cells are controls."
+        )
+    return groups.astype("category")
+
+
+def control_mask(adata) -> pd.Series:
+    """Boolean mask of the control cells, from whichever column is present.
+
+    ``is_control`` is the input contract, but ``_standardize_obs_format``
+    consumes it and leaves ``control`` (0/1) in its place, so code that runs
+    either side of standardization has to accept both. The perturbation column
+    is deliberately not consulted: datasets label controls in their own way
+    ("non-targeting", "control", "NTC", "DMSO", ...).
+    """
+    if IS_CONTROL in adata.obs.columns:
+        return adata.obs[IS_CONTROL].astype(bool)
+    if CONTROL in adata.obs.columns:
+        return adata.obs[CONTROL].astype(int).astype(bool)
+    raise KeyError(
+        f"No control column: expected {IS_CONTROL!r} or {CONTROL!r} in obs, "
+        f"got {list(adata.obs.columns)}."
+    )
+
+
+def _load_adata(file_path: Path, debug: bool, pert_name: str) -> sc.AnnData:
+    """
+    Load AnnData object from file
+
+    Args:
+        file_path: path to the file
+        debug: debug flag
+    """
+    if debug:
+        adata = sc.read_h5ad(file_path, backed="r")
+        most_common = set(adata.obs[pert_name].value_counts().index[:15])
+        subset = adata.obs[pert_name].isin(most_common)
+        adata = adata[subset, :].to_memory()
+    else:
+        adata = sc.read_h5ad(file_path)
+        if GENE_NAME in adata.var.columns:
+            adata.var = adata.var[[GENE_NAME]]
+            adata.var_names = list(adata.var[GENE_NAME])
+        else:
+            # fall back to var_names when `GENE_NAME` is missing from `adata.var`
+            adata.var[GENE_NAME] = list(adata.var_names)
+
+        adata.var_names_make_unique()
+
+    # Note that `CELL_TYPE` defaults to `cell_line`, which we might be imprecise
+    # Here, we use `cell_type` in case the default is not present
+    if "cell_type" in adata.obs.columns and CELL_TYPE not in adata.obs.columns:
+        adata.obs[CELL_TYPE] = adata.obs["cell_type"]
+    return adata
+
+
+def _filter_adata_by_cells(
+    adata: sc.AnnData, min_cells: int, pert_name: str
+) -> sc.AnnData:
+    """
+    Filter AnnData object by minimum number of cells
+
+    Args:
+        adata: AnnData object
+        min_cells: minimum number of cells
+    """
+    valid_perturbations = (
+        (adata.obs[pert_name].value_counts() >= min_cells)
+        .loc[lambda x: x]
+        .index.tolist()
+    )
+
+    return adata[adata.obs[pert_name].isin(valid_perturbations)].copy()
+
+
+def normalize_and_log_transform(
+    adata: sc.AnnData, target_sum: Optional[int] = None
+) -> sc.AnnData:
+    """
+    Normalize and log transform AnnData object
+
+    Args:
+        adata: AnnData object
+    """
+    if target_sum is not None:
+        sc.pp.normalize_total(adata, target_sum=target_sum)
+    else:
+        sc.pp.normalize_total(adata)
+    sc.pp.log1p(adata)
+    return adata
+
+
+def _filter_adata_by_perturbations(
+    adata: sc.AnnData, valid_perturbations: List[str], pert_name: str
+) -> sc.AnnData:
+    """
+    Filter AnnData object by valid perturbations
+
+    Args:
+        adata: AnnData object
+        valid_perturbations: list of valid perturbations
+    """
+    adata = adata[
+        (adata.obs[pert_name].isin(valid_perturbations)) | (adata.obs[IS_CONTROL])
+    ].copy()
+
+    return adata
+
+
+def _ensure_required_columns(adata: sc.AnnData, pert_name: str) -> sc.AnnData:
+    """
+    Ensure the input AnnData object has the required columns
+
+    Args:
+        adata: AnnData object
+    """
+    required_columns = [pert_name, IS_CONTROL, BATCH_RAW, CELL_TYPE]
+
+    for col in required_columns:
+        if col not in adata.obs.columns:
+            raise ValueError(f"Required column '{col}' is missing from adata.obs")
+
+
+def _standardize_obs_format(
+    adata: sc.AnnData, handler: PerturbationHandler
+) -> sc.AnnData:
+    """
+    Standardize the AnnData obs object to what our model uses.
+    Requires the original obs to have the following columns (check their actual columns in constants.py):
+    - GENE_NAME
+    - IS_CONTROL
+    - BATCH_RAW
+    - CELL_LINE
+    Args:
+        adata: AnnData object
+        handler: PerturbationHandler instance for type-specific logic
+    """
+    pert_name = handler.pert_column_name
+
+    _ensure_required_columns(adata, pert_name)
+
+    adata.obs[CONDITION] = adata.obs[pert_name].astype(str)
+
+    # Put each condition in canonical form one label at a time: a single target
+    # becomes "GENE+ctrl", a combination stays "A+B" (sorted). Deciding this per
+    # row is what lets a dataset mix singles and combinations: a blanket "+ctrl"
+    # over all of them would turn "A+B" into "A+B+ctrl", and its dose into
+    # "1+1+1" instead of "1+1".
+    adata.obs.loc[~adata.obs[IS_CONTROL], CONDITION] = (
+        adata.obs.loc[~adata.obs[IS_CONTROL], pert_name]
+        .astype(str)
+        .map(canonicalize_condition)
+    )
+
+    adata.obs.loc[adata.obs[IS_CONTROL], CONDITION] = CONTROL_LABEL
+    adata.obs[CONDITION] = adata.obs[CONDITION].astype("category")
+    adata.obs[CONTROL] = adata.obs[IS_CONTROL].astype(int).astype("category")
+    adata.obs[BATCH] = adata.obs[BATCH_RAW].astype("category")
+    adata.obs[CELL_TYPE] = adata.obs[CELL_TYPE]
+
+    adata.var = adata.var[[GENE_NAME]]
+    adata.var_names = list(adata.var[GENE_NAME])
+    adata.var_names_make_unique()
+
+    # Process dose info using handler (no if/else!)
+    adata = handler.process_dose_info(adata)
+
+    # Create condition name
+    adata.obs[CONDITION_NAME] = adata.obs.apply(
+        lambda x: "_".join([x[CELL_TYPE], x[CONDITION], x[DOSE]]), axis=1
+    )
+
+    adata.obs = adata.obs[
+        [CONDITION, DOSE, CONTROL, BATCH, CELL_TYPE, CONDITION_NAME, pert_name]
+    ]
+
+    adata.obs = adata.obs.astype("category")
+    adata.obs_names_make_unique()
+
+    adata.X = sparse.csr_matrix(adata.X)
+
+    return adata
+
+
 def _rank_genes_groups_by_cov(
     adata: sc.AnnData,
     groupby: str,
@@ -212,6 +437,9 @@ def _rank_genes_groups_by_cov(
 ) -> Union[Dict, None]:
     """
     Rank genes groups by covariate
+
+    Adapted from GEARS: https://github.com/snap-stanford/GEARS
+    Original implementation in gears/data_utils.py
 
     Args:
         adata: AnnData object

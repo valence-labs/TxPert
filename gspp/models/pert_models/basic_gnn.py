@@ -1,9 +1,8 @@
-from typing import Union, Literal, Tuple
+from typing import Literal
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
 from gspp.data.graphmodule import GSPGraph
 
 from gspp.constants import GNN_DICT
@@ -11,11 +10,12 @@ from gspp.constants import GNN_DICT
 
 class GNN(nn.Module):
     """
-    Basic GNN model for perturbation prediction
+    Basic GNN model for perturbation prediction (similar but not limited to GEARS perturbation GNN)
 
     Args:
-        graph (GSPGraph): Graph object containing the edge index and edge weight.
         in_dim (int): Dimension of the input data.
+        graph (GSPGraph): Graph object containing the edge index, edge weight and optional precomputed input node features.
+        node_feat_dict (Dict[str, torch.Tensor]): Dictionary containing the precomputed input node features.
         layer_type (str): Type of GNN layer to use (see GNN_DICT for few options).
         num_layers (int): Number of GNN layers.
         skip (str): Type of skip connection to use.
@@ -26,13 +26,13 @@ class GNN(nn.Module):
         concat (bool): Whether to concatenate the multi-head attention outputs (sum aggregation if `False`).
         add_self_loops (bool): Whether to add self-loops to the graph.
         use_edge_weight (bool): Whether to use edge weights.
-        use_struc_feat (bool): Whether to use structural features. TODO (Fred): Not implemented yet
+        frozen_embeddings (bool): Whether to freeze the perturbation embeddings passed by graph module during training.
         device (str): Device to run the model on.
     """
 
     def __init__(
         self,
-        graph: Union[GSPGraph, Tuple],
+        graph: GSPGraph,
         in_dim: int = None,
         layer_type: str = "gat_v2",
         num_layers: int = 4,
@@ -46,7 +46,8 @@ class GNN(nn.Module):
         concat: bool = False,
         add_self_loops: bool = False,
         use_edge_weight: bool = False,
-        use_struc_feat: bool = False,
+        frozen_embeddings: bool = False,
+        use_struc_feat: bool = False,  # Not used in basic_gnn, kept for config compatibility
         device: str = "cpu",
     ):
         super(GNN, self).__init__()
@@ -56,10 +57,9 @@ class GNN(nn.Module):
         if "gat" not in layer_type:
             concat = False
 
-        if isinstance(graph, Tuple):
-            self.num_perts = graph[-1]
-        else:
-            self.num_perts = next(iter(graph.graph_dict.values()))[-1]
+        pert2id = next(iter(graph.graph_dict.values()))[-1]
+        self.num_perts = len(pert2id)
+        node_feat = graph.node_feat
 
         self.num_layers = num_layers
         self.skip = skip
@@ -72,19 +72,30 @@ class GNN(nn.Module):
         self.use_cntr = False
         self.cat_cntr = False
 
-        # Learned perturbation embeddings for each perturbation gene (these are the input node features)
-        self.pert_embeddings = nn.Embedding(
-            num_embeddings=self.num_perts,
-            embedding_dim=hidden_dim,
-            device=device,
-        )
+        self.map_x_first = False
+
+        in_dim = hidden_dim if in_dim is None else in_dim
+
+        if node_feat is not None:
+            emb_matrix = graph.node_feat
+            self.pert_embeddings = nn.Embedding.from_pretrained(
+                embeddings=emb_matrix, freeze=frozen_embeddings
+            )
+            emb_dim = self.pert_embeddings.embedding_dim
+            self.embedding_mlp = nn.Linear(emb_dim, in_dim)
+            self.map_x_first = True
+        else:
+            # fallback: learn from scratch
+            self.pert_embeddings = nn.Embedding(
+                num_embeddings=self.num_perts, embedding_dim=in_dim, device=device
+            )
+            if frozen_embeddings:
+                self.pert_embeddings.weight.requires_grad = False
 
         gnn_layer = GNN_DICT[layer_type]
 
         self.gnn_layers = nn.ModuleList()
         self.skip_layers = nn.ModuleList()
-
-        in_dim = hidden_dim if in_dim is None else in_dim
 
         res_dim = 0
         for idx in range(num_layers):
@@ -94,7 +105,7 @@ class GNN(nn.Module):
                     hidden_dim,
                     edge_dim=1 if use_edge_weight else None,
                     heads=num_heads,
-                    concat=concat,
+                    concat=concat,  # if idx < num_layers - 1 else False,
                     add_self_loops=add_self_loops,
                 )
             )
@@ -110,11 +121,14 @@ class GNN(nn.Module):
             in_dim = (
                 res_dim + num_heads * hidden_dim if concat else res_dim + hidden_dim
             )
-
         self.out_nn = nn.Linear(in_dim, out_dim)
 
     def forward(self, edge_index, edge_weight, z_intrinsic=None):
+
         x = self.pert_embeddings(torch.arange(self.num_perts, device=self.device))
+
+        if self.map_x_first:
+            x = self.embedding_mlp(x)
 
         if not self.use_edge_weight:
             edge_weight = None

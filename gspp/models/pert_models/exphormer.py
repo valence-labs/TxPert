@@ -1,4 +1,4 @@
-from typing import Union, Literal, Tuple
+from typing import Literal
 
 import torch
 import torch.nn as nn
@@ -13,17 +13,20 @@ from torch_geometric.utils import is_undirected
 
 class ExphormerModel(nn.Module):
     """
-    This model implements the Exphormer architecture, as introduced in arXiv:2303.06147.
-    Exphormer is a sparse graph transformer model that enhances message propagation
-    by incorporating an expander graph layout on top of the inherent graph edges. This
-    design endows the model with robust universal message propagation capabilities.
+    The model uses Exphormer model from https://arxiv.org/abs/2303.06147. It is a sparse graph transformer model that uses expander layout on top of the graph edges and gives some nice universal message propagation properties.
+    The model uses edge features for distinguishing different edge types, and thus, we can use many different variants of edges.
+    The model is capable of using several graphs at the same time, and it will use the union of the edges of all graphs.
+    Different edge types can be distinguished by torch learnable embedding, or, by a multihot encoding, which makes a smaller number of edges and avoids duplicating the edges.
+    The model can include positional encodings as well, which are precomputed on undirected StringDB and stored in the cache. Because node features are learnable, these positional encodings do not seem to be as effective as the literature shows.
+    The model is capable of using MPNN as well, as used in the original paper, but the follow up work https://arxiv.org/abs/2411.16278 removes them and gets competetive results with simpler model.
+    The MPNN is a GATv2Conv layer, which can be modified in the future to use other types of MPNN.
 
     Args:
-        graph (Union[GSPGraph, Tuple]): Input graph structure, either as a GSPGraph or a tuple.
-        layer_type (str): Type of layer to use, either "exphormer" (only Transformer part) or "exphormer_w_mpnn" (hybrid Transformer/message-passing-neural-network).
+        in_dim (int): Input feature dimension for the model.
+        graph (GSPGraph): Input graph structure.
+        layer_type (str): Type of layer to use, either "exphormer" or "exphormer_w_mpnn".
         num_layers (int): Number of ExphormerLayer modules in the model.
         hidden_dim (int): Hidden feature dimension for the model.
-        in_dim (int): Input feature dimension for the model.
         out_dim (int): Output feature dimension; defaults to `hidden_dim` if not specified.
         dropout (float): Dropout probability for regularization.
         num_heads (int): Number of attention heads in each ExphormerLayer.
@@ -32,15 +35,17 @@ class ExphormerModel(nn.Module):
         expander_degree (int): Degree of the expander graph used for additional edges.
         add_reverse_edges (bool): Whether to add reverse edges to the graph if it is directed.
         pos_enc (str): Type of positional encoding to use ("none", "RWSE", "LapPE", or "RWSE+LapPE").
+        pos_enc_paths (dict): Paths to precomputed positional encodings, keyed by "RWSE"
+            and/or "LapPE" (torch-saved tensors). Required when pos_enc != "none".
         union_edge_type (str): Type of edge feature representation, either "multihot" or "torch_emb".
         edge_feat_map_type (str): Type of edge feature mapping, either "linear", "mlp", or "mlp_w_nodes".
-        gate_v (bool): Whether to use a gating mechanism for v mapping using edge features.
+        frozen_embeddings (bool): Whether to freeze the perturbation embeddings passed by graph module during training.
         device (str): The device on which the model will run (e.g., "cpu" or "cuda").
     """
 
     def __init__(
         self,
-        graph: Union[GSPGraph, Tuple],
+        graph: GSPGraph,
         layer_type: Literal["exphormer", "exphormer_w_mpnn"] = "exphormer",
         num_layers: int = 4,
         skip: Literal[
@@ -57,12 +62,12 @@ class ExphormerModel(nn.Module):
         use_struc_feat: bool = False,  # Not actually used in this model
         expander_degree: int = 3,
         add_reverse_edges: bool = True,
-        pos_enc: Literal[
-            "none", "RWSE", "LapPE", "RWSE+LapPE"
-        ] = "none",  # No posenc support in the current version
+        pos_enc: Literal["none", "RWSE", "LapPE", "RWSE+LapPE"] = "none",
+        pos_enc_paths: dict = None,
         union_edge_type: Literal["multihot", "torch_emb"] = "multihot",
         edge_feat_map_type: Literal["linear", "mlp", "mlp_w_nodes"] = "mlp",
         gate_v: bool = False,
+        frozen_embeddings: bool = False,
         device: str = "cpu",
     ):
         super().__init__()
@@ -83,10 +88,8 @@ class ExphormerModel(nn.Module):
 
         self.layers = nn.ModuleList()
 
-        if isinstance(graph, Tuple):
-            self.num_perts = graph[-1]
-        else:
-            self.num_perts = next(iter(graph.graph_dict.values()))[-1]
+        pert2id = next(iter(graph.graph_dict.values()))[-1]
+        self.num_perts = len(pert2id)
 
         for _ in range(num_layers):
             self.layers.append(
@@ -102,12 +105,24 @@ class ExphormerModel(nn.Module):
             )
         self.out_nn = nn.Linear(hidden_dim, out_dim)
 
-        # Learned perturbation embeddings for each perturbation gene (these are the input node features)
-        self.pert_embeddings = nn.Embedding(
-            num_embeddings=self.num_perts,
-            embedding_dim=hidden_dim,
-            device=device,
-        )
+        self.map_x_first = False
+        if graph.node_feat is not None:
+            emb_matrix = graph.node_feat
+            self.pert_embeddings = nn.Embedding.from_pretrained(
+                embeddings=emb_matrix, freeze=frozen_embeddings
+            )
+            emb_dim = self.pert_embeddings.embedding_dim
+            self.embedding_mlp = nn.Linear(emb_dim, hidden_dim)
+            self.map_x_first = True
+        else:
+            # Learned perturbation embeddings for each perturbation gene (these are the input node features)
+            self.pert_embeddings = nn.Embedding(
+                num_embeddings=self.num_perts,
+                embedding_dim=hidden_dim,
+                device=device,
+            )
+            if frozen_embeddings:
+                self.pert_embeddings.weight.requires_grad = False
 
         edge_set_list = []
         edge_type_list = []
@@ -202,8 +217,43 @@ class ExphormerModel(nn.Module):
         else:
             raise ValueError(f"Unknown union edge type: {self.union_edge_type}")
 
+        self.pos_enc = pos_enc
+        if self.pos_enc != "none":
+            required = self.pos_enc.split("+")
+            missing = [k for k in required if not (pos_enc_paths or {}).get(k)]
+            if missing:
+                raise ValueError(
+                    f"pos_enc={self.pos_enc!r} requires pos_enc_paths for {missing}"
+                )
+        if self.pos_enc == "RWSE":
+            print("Using RWSE positional encoding")
+            self.pe_raw = torch.load(pos_enc_paths["RWSE"], weights_only=True).to(
+                device
+            )
+        elif self.pos_enc == "LapPE":
+            print("Using LapPE positional encoding")
+            self.pe_raw = torch.load(pos_enc_paths["LapPE"], weights_only=True)[
+                "EigVecs"
+            ].to(device)
+        elif self.pos_enc == "RWSE+LapPE":
+            print("Using RWSE+LapPE positional encoding")
+            rw_pe_raw = torch.load(pos_enc_paths["RWSE"], weights_only=True).to(device)
+            lap_pe_raw = torch.load(pos_enc_paths["LapPE"], weights_only=True)[
+                "EigVecs"
+            ].to(device)
+            self.pe_raw = torch.cat((rw_pe_raw, lap_pe_raw), dim=-1)
+
+        if self.pos_enc != "none":
+            self.dim_pe = 16
+            self.pe_norm = nn.BatchNorm1d(self.pe_raw.shape[-1])
+            self.pe_lin = nn.Linear(self.pe_raw.shape[-1], self.dim_pe)
+            self.mix_pe_x = nn.Linear(hidden_dim + self.dim_pe, hidden_dim)
+
     def forward(self):
         x = self.pert_embeddings(torch.arange(self.num_perts, device=self.device))
+
+        if self.map_x_first:
+            x = self.embedding_mlp(x)
 
         if self.union_edge_type == "multihot":
             edge_attr = self.edge_feat_map(self.edge_type_multihot)
@@ -212,6 +262,10 @@ class ExphormerModel(nn.Module):
             if self.use_edge_weight:
                 edge_weight_emb = self.edge_weight_map(self.local_edge_weight)
                 edge_attr[self.edge_type == 0] += edge_weight_emb
+
+        if self.pos_enc != "none":
+            pe_emb = self.pe_lin(self.pe_norm(self.pe_raw))
+            x = self.mix_pe_x(torch.cat((pe_emb, x), dim=-1))
 
         for layer in self.layers:
             x, edge_attr = layer(x, self.edge_index, edge_attr, self.local_edge_index)
@@ -225,7 +279,13 @@ class ExphormerModel(nn.Module):
 
 class ExphormerLayer(nn.Module):
     """
-    This layer implements the original Exphormer layer with some adaptations from the follow-up work Spexphormer (arXiv:2411.16278).
+    ExphormerLayer is a sparse graph transformer layer, based on https://arxiv.org/abs/2303.06147 & https://arxiv.org/abs/2411.16278.
+    It uses a multi-head attention mechanism to propagate messages between nodes in the graph, with an enhanced attention pattern using expander graphs.
+    The layer can also include a local graph convolution (GATv2Conv) for additional message passing.
+    The layer supports different types of edge feature mapping, including linear transformation, multi-layer perceptron (MLP), and MLP with node features.
+    The layer can also include positional encodings for the nodes, which are precomputed on undirected StringDB and stored in the cache.
+    The layer can be used with multiple graphs, and it will use the union of the edges of all graphs.
+
 
     Args:
         in_dim (int): Input feature dimension of the nodes.
@@ -240,7 +300,6 @@ class ExphormerLayer(nn.Module):
             - "mlp_w_nodes": MLP with node features included in edge feature mapping.
         add_mpnn (bool, optional): Whether to include a local graph convolution
             (GATv2Conv) for additional message passing. Default is False.
-        gate_v (bool, optional): Whether to use a gating mechanism for v mapping using edge features. Default is False.
 
     Forward Args:
         h (torch.Tensor): Node feature matrix of shape (num_nodes, in_dim).

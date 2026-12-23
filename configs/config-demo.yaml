@@ -1,0 +1,104 @@
+# Tiny synthetic demo: the three synthetic h5ads in data/demo/source/, read by
+# explicit path. Single cell line, a few seconds end to end. This is the same
+# path new datasets are onboarded through, so it doubles as a worked example.
+#
+# Run from repo root:  uv run python main.py --config-name=config-demo
+
+wandb:
+  name: TxPert-demo
+  project: TxPert
+
+model:
+  model_type: txpert
+  no_basal_model: false
+  no_pert_model: false
+  hidden_dim: 8
+  latent_dim: 8
+  dropout: 0.1
+  use_batch_norm: true
+  use_layer_norm: false
+  omit_cntr: false
+  mse_weight: 1
+  slow_benchmark: false
+
+  cntr_model:
+    model_type: mlp
+    rank: 2
+    decode_latent: false
+    use_batch_norm: true
+    use_layer_norm: false
+
+  pert_model:
+    pert_type: gene
+    model_type: gnn
+    layer_type: gat_v2
+    num_layers: 1
+    hidden_dim: 8
+    skip: skip_cat
+    dropout: 0.1
+    num_heads: 1
+    concat: true
+    add_self_loops: true
+    use_edge_weight: false
+    use_struc_feat: false
+
+datamodule:
+  datasource: generic
+  data_paths:
+    - data/demo/source/AAA.h5ad
+  cache_dir: data/demo/cache-generic
+  pert_effect_filter: null  # the demo perturbations do not target measured genes
+  match_cntr: false
+  avg_cntr: false
+  batch_size: 2
+  xtraining_strategy: train_together_implicit
+  test_cell_type: AAA
+  train_cell_types: ${datamodule.test_cell_type}
+  combine_strategy: intersect
+  hvg_number: 32
+  target_sum: 400
+  min_cells: 1
+  min_de_genes: 0
+  embed_cntr: true
+  test_split: 0
+  use_cache: true
+  n_jobs_preprocessing: 1
+  debug: false
+  obsm_key: raw
+
+graph:
+  # STRING/GO/etc. live with production assets (same as config.yaml); demo dirs are only for local h5ad.
+  graph_cfg:
+    graph1:
+      graph_type: string 
+      reduce2perts: true
+      norm_weights: false
+      mode: top_20
+      p_downsample: 1.0
+      p_rewire_src: 0.0
+      p_rewire_tgt: 0.0
+
+training:
+  seed: 1
+  epochs: 3
+  # bf16 on H100; use "16-mixed" on older GPUs without bf16.
+  precision: bf16-mixed
+  accumulate_grad_batches: 2
+  lr: 0.01
+  lr_scheduler:
+    type: cosine
+    warmup_epochs: 1
+    total_epochs: ${training.epochs}
+  weight_decay: 0.0
+  check_val_every_n_epoch: 1
+  checkpoint:
+    save_top_k: 0
+    every_n_epochs: 1
+    save_last: true
+  run_val_on_train_data: false
+  match_cntr_for_eval: true
+  fully_deterministic: true
+  deterministic_warn_only: true
+
+mode: train
+checkpoint_path: null
